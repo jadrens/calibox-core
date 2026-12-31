@@ -35,7 +35,7 @@ outbounds:
     # obfs-prefix: auto                         # auto | none | tls．默认：auto
     # autotune: 0                               # UDP 混淆头自动择优周期秒数（0 关闭）
     # look: none                                # none | quic | tls．默认：none
-    # look-name: cover.example.org              # 伪装握手的 SNI 域名．默认：server
+    # look-name: cover.example.org              # 伪装握手的 SNI 域名，可用逗号写多个．默认：由内核挑选网站
     # hello: browser                            # 首次握手即发送双密钥浏览器 ClientHello（服务端需 >= 313）
     # paths: 1                                  # 多路径并发套接字数（1..=16）．默认：1
     # hop: 0                                    # 无损会话轮换周期秒数（0 关闭）
@@ -47,7 +47,7 @@ outbounds:
     # tail-repair: true                         # 条带尾部前向冗余修复．默认：true
     # stream-window: 8388608                    # 单流接收窗口字节数（0 使用默认 8 MiB）
     # conn-window: 33554432                     # 连接总接收窗口字节数（0 使用默认 32 MiB）
-    # send-buffer: 8388608                      # 单流发送缓冲字节数（0 使用默认 8 MiB）
+    # send-buffer: 8388608                      # 一个连接内所有流共用的发送缓冲字节数（0 使用默认 8 MiB）
     # max-streams: 1024                         # 最大并发流数（0 使用默认 1024）
     # max-rate: '500Mbps'                       # 流发送速率上限
     # idle-timeout: 120                         # 空闲超时秒数．默认：120
@@ -108,12 +108,15 @@ Tsubasa v2 出站（实验特性，只有文件名带 `-noncommercial` 的安装
 
 - `look: quic`：UDP 下模拟 Chrome QUIC Initial / Handshake 握手（含多区间 ACK、完成后确认包与 ShortHeader 清零 spin bit）；在 FakeTCP 路径上自动采用浏览器 TLS 1.3 握手与 ApplicationData 记录封装．
 - `look: tls`：浏览器 TLS 1.3 握手与记录层伪装，只能用于 `transport: faketcp`（当无特权策略退回 `udp` 时会自动改写为 `look: quic` 并记录告警）．`transport: auto` 请使用 `look: quic`．
-- `look-name`：ClientHello 中的 SNI 域名，省略时取 `server`．
+- `look-name`：ClientHello 中的 SNI 域名．可用逗号写多个（如 `a.example.com,b.example.com`）．省略时由内核从内置的常见网站中挑选，同一密码与服务器总是先选同一个；某个域名疑似被网络封锁时会暂时换用下一个．若服务端设置了 `http-target`，这里应填证书覆盖的域名．
+- `look: quic` 时握手和连接开头的数据包不超过 1250 字节，与浏览器的 QUIC 连接一致．
 - `hello: browser`：可选．首次连接即发送两份独立 X25519 公钥的浏览器原生 ClientHello（默认首次连接采用兼容上游 310/312 的单密钥探测，确认服务端支持 `CAP_TWO_KEYS` 后自动记忆并切换为双密钥）．
 
 **`paths` / `hop`**: `integer` / `integer`
 
 单会话并发路径数（`1..=16`，默认 `1`）与无损会话轮换间隔秒数（默认关闭，开启后按 `hop ± hop/3` 抖动新建会话并平滑迁移已打开的流）．
+
+有流打开而服务器在 UDP 上持续无应答时（端口映射失效、网络切断该连接等），内核会在约 2 秒后自动换用新会话和新源端口，已打开的流继续传输，无需设置 `hop`．
 
 **`calibrate` / `pmtu` / `mtu` / `window` / `policy`**: `boolean` / `boolean` / `integer` / `string` / `string`
 

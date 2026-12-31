@@ -8,7 +8,7 @@
 | [xray-rust](https://github.com/aimalygin/xray-rust) | aimalygin | Hysteria 2 的拥塞控制，QUIC 的 Chrome ClientHello | [`crates/hy2/`](crates/hy2/THIRD-PARTY.md)、[`crates/chrome-quic/`](crates/chrome-quic/THIRD-PARTY.md) |
 | [Quinn](https://github.com/quinn-rs/quinn) 的分支 [xray-quinn-proto](https://crates.io/crates/xray-quinn-proto) | The quinn Developers | ClientHello 在 QUIC 首包中的排列 | [`crates/chrome-quic/`](crates/chrome-quic/THIRD-PARTY.md) |
 | [h3-quinn](https://github.com/hyperium/h3) | h3 authors | HTTP/3 与 Quinn 的连接封装 | [`crates/hy2/src/dispatch.rs`](crates/hy2/THIRD-PARTY.md) |
-| [Yacd](https://github.com/haishanh/yacd) | Haishan | 网页面板 | [`dashboard/`](dashboard/LICENSE) |
+| [Yacd](https://github.com/haishanh/yacd) | Haishan | 网页面板 | [`client-dashboard/`](client-dashboard/LICENSE) |
 
 **移植**：原代码是 Go 或 C，对照源码改写成 Rust 或 eBPF。
 
@@ -31,7 +31,7 @@
 
 **直接使用**：[Patrick Hand SC](https://fonts.google.com/specimen/Patrick+Hand+SC) 字体，作者 Patrick Wagesreiter，只截取了用到的字符，仍按 [OFL](tools/code-lines/OFL.txt) 使用，位于 `tools/code-lines/`。
 
-通过 Cargo 和 npm 引入的依赖库不在此列，见 `Cargo.lock` 和 `dashboard/` 中的锁文件。
+通过 Cargo 和 npm 引入的依赖库不在此列，见 `Cargo.lock` 以及 `client-dashboard/`、`server-panel/` 中的锁文件。
 
 ## 内核态代码的许可证
 

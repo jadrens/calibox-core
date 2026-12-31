@@ -455,11 +455,14 @@ async fn dial(target: impl ToSocketAddrs, tfo: Tfo, bind: &BindOptions) -> io::R
     dial_sequential(&filtered, tfo, bind, None).await
 }
 
-pub(super) const fn resolve_udp_buffer_size(configured: usize, preferred: usize) -> usize {
-    if configured > 0 {
+/// The size for a socket that carries a whole tunnel, whose protocol asks for `preferred`. Only
+/// a size that the user set (`fixed`) may be less: that of a profile is meant for the sockets of
+/// single sessions, and a tunnel over a long path has more than that on its way.
+pub(super) fn resolve_udp_buffer_size(configured: usize, fixed: bool, preferred: usize) -> usize {
+    if fixed && configured > 0 {
         configured
     } else {
-        preferred
+        configured.max(preferred)
     }
 }
 
@@ -550,8 +553,9 @@ pub fn tune_udp_socket<'s>(socket: impl Into<socket2::SockRef<'s>>, preferred: u
         use std::os::windows::io::AsRawSocket;
         super::socket::disable_udp_connreset(sock.as_raw_socket());
     }
-    let rcv = resolve_udp_buffer_size(udp_recv_buffer_bytes(), preferred);
-    let snd = resolve_udp_buffer_size(udp_send_buffer_bytes(), preferred);
+    let t = super::socket::socket_tuning();
+    let rcv = resolve_udp_buffer_size(t.udp_recv_buffer_bytes, t.udp_recv_buffer_fixed, preferred);
+    let snd = resolve_udp_buffer_size(t.udp_send_buffer_bytes, t.udp_send_buffer_fixed, preferred);
     tune_udp_buffer_pair(sock, rcv, snd);
 }
 

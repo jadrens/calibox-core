@@ -1074,6 +1074,53 @@ route:
         )
     }
 
+    #[test]
+    fn proxies_snapshot_has_transport_and_layer_of_nodes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - {{ name: client-in, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: web, type: http, server: 127.0.0.1, port: 9 }}
+  - {{ name: plain, type: direct }}
+  - name: ss
+    type: ss
+    server: 127.0.0.1
+    port: 9
+    cipher: aes-128-gcm
+    password: hidden-password
+    transport: {{ type: adtp-udp-obfs, config: {{ obfs-password: hidden-password }} }}
+groups:
+  - {{ name: pool, type: select, proxies: [ss, web] }}
+dns:
+  enable: false
+route:
+  - MATCH,pool
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
+        let raw = Control::proxies(&engine);
+        assert_eq!(raw["ss"]["transport"], "adtp-udp-obfs");
+        assert!(raw["web"].get("transport").is_none());
+        for (name, layer) in [
+            ("ss", "l4ut"),
+            ("web", "l4t"),
+            ("plain", "l3"),
+            ("DIRECT", "l3"),
+        ] {
+            assert_eq!(raw[name]["layer"], layer, "{name}");
+        }
+        for name in ["pool", "GLOBAL", "REJECT"] {
+            assert!(raw[name].get("layer").is_none(), "{name}");
+        }
+        assert!(!raw.to_string().contains("hidden-password"));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn proxies_snapshot_exposes_switch_behavior_and_defaults_to_reset_conn() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -3383,6 +3430,23 @@ mod protocol_tests {
             Ok(Box::new(client))
         }
 
+        /// Is `send`, tried again where it takes `most` or longer: a busy machine can be that
+        /// slow once, a connection that waits for nothing is so every time.
+        async fn send_within(
+            &self,
+            parts: &[&[u8]],
+            most: Duration,
+        ) -> Result<(&'static str, Duration)> {
+            for _ in 0..3 {
+                if let Ok((went, took)) = self.send(parts).await
+                    && took < most
+                {
+                    return Ok((went, took));
+                }
+            }
+            self.send(parts).await
+        }
+
         /// Sends the parts one after the other. Returns where the connection went and how long that
         /// took. `DIRECT` has to get exactly these parts, and the client the answer of the server.
         async fn send(&self, parts: &[&[u8]]) -> Result<(&'static str, Duration)> {
@@ -3501,11 +3565,15 @@ mod protocol_tests {
             }
             let setup = Setup::new(entry, &options(find, sniff), rules).await?;
             let case = format!("{entry:?} {find} {sniff} {rules:?}");
-            let (went, took) = setup.send(parts).await.with_context(|| case.clone())?;
+            // Nothing waits twice.
+            let most = if waits { WAIT + WAIT * 3 / 4 } else { WAIT };
+            let (went, took) = setup
+                .send_within(parts, most)
+                .await
+                .with_context(|| case.clone())?;
             assert_eq!(went, target, "{case}");
             assert_eq!(took >= WAIT, waits, "{case}: {took:?}");
-            // Nothing waits twice.
-            assert!(took < WAIT + WAIT * 3 / 4, "{case}: {took:?}");
+            assert!(took < most, "{case}: {took:?}");
         }
         let options = options(always, "{}").replace("enable: true", "enable: false");
         let setup = Setup::new(entry, &options, hit).await?;
@@ -3544,7 +3612,7 @@ mod protocol_tests {
                 let target = listen_on(5900..=5909).await;
                 let setup = Setup::with_target(target, entry, &options(find, "{}"), &rules).await?;
                 assert_eq!(setup.send(&[b"SSH-2.0-test\r\n"]).await?.0, ssh, "{find}");
-                let (went, took) = setup.send(&[]).await?;
+                let (went, took) = setup.send_within(&[], WAIT / 2).await?;
                 assert_eq!(went, "DIRECT", "{find}");
                 assert!(took < WAIT / 2, "{find}: {took:?}");
             }

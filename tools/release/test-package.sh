@@ -19,6 +19,7 @@ for edition in standard noncommercial; do
     tar -C /tmp/archive --strip-components=1 -xzf /dist/$arch.tar.gz
     if [ -f /tmp/archive/LICENSE-tsubasa ]; then found=yes; else found=no; fi
     [ "$found" = "$tsubasa" ]
+    /tmp/archive/calibox-panel -V
   fi
   example=/usr/share/doc/calibox-core/examples/linux.yaml
   [ -f "$example" ] || example=/tmp/archive/linux.yaml
@@ -29,6 +30,12 @@ for edition in standard noncommercial; do
   [ "$found" = "$tsubasa" ]
   test -f /usr/lib/systemd/system/calibox-core.service
   test -d /etc/calibox
+  # The first configuration of the panel must suit the core.
+  test -f /usr/lib/systemd/system/calibox-panel.service
+  calibox-panel setup > /dev/null
+  calibox-core --check -c /etc/calibox/config.yaml
+  rm /etc/calibox/config.yaml /etc/calibox/panel.yaml
   if command -v dpkg > /dev/null; then dpkg -r calibox-core; else rpm -e calibox-core; fi
   test ! -e /usr/bin/calibox-core
+  test ! -e /usr/bin/calibox-panel
 done

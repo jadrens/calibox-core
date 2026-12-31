@@ -92,6 +92,16 @@ async fn ask(resolver: &Resolver, name: &str, kind: RecordType) -> Message {
     Message::from_vec(&answer).unwrap()
 }
 
+/// Waits until the handshake with `www.example.org` is over. An answer does not wait that long on
+/// a slow machine.
+async fn handshake_done(resolver: &Resolver) {
+    ask(resolver, "www.example.org.", RecordType::HTTPS).await;
+    let mut accepts = resolver.quic.sites.lock()["www.example.org"]
+        .accepts
+        .clone();
+    accepts.wait_for(Option::is_some).await.unwrap();
+}
+
 fn has_h3(answer: &Message) -> bool {
     let https = |record: &Record| matches!(record.data(), Some(RData::HTTPS(r)) if offers_h3(r));
     answer.answers().iter().any(https)
@@ -103,6 +113,7 @@ async fn sites_with_http3_get_a_record() {
     let node = Arc::new(To(endpoint.local_addr().unwrap(), AtomicUsize::new(0)));
     let resolver = resolver(client, node.clone());
     assert!(!resolver.told_quic("www.example.org"));
+    handshake_done(&resolver).await;
     let first = ask(&resolver, "www.example.org.", RecordType::HTTPS).await;
     assert!(has_h3(&first), "{first:?}");
     assert_eq!(first.answers().len(), 1);
@@ -154,6 +165,7 @@ async fn sites_without_http3_get_no_record() {
     let (endpoint, client) = server("other");
     let node = Arc::new(To(endpoint.local_addr().unwrap(), AtomicUsize::new(0)));
     let resolver = resolver(client.clone(), node);
+    handshake_done(&resolver).await;
     let answer = ask(&resolver, "www.example.org.", RecordType::HTTPS).await;
     assert!(answer.answers().is_empty());
     assert!(!resolver.told_quic("www.example.org"));
@@ -196,6 +208,7 @@ async fn existing_records_and_aliases_are_respected() {
     let mut response = own("h2");
     resolver.quic.complete(&request, &mut response).await;
     assert!(!has_h3(&response) && !resolver.told_quic("www.example.org"));
+    handshake_done(&resolver).await;
     let mut response = own("h3");
     resolver.quic.complete(&request, &mut response).await;
     assert_eq!(response.answers().len(), 1);

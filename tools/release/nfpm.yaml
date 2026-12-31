@@ -17,6 +17,13 @@ contents:
     dst: /usr/bin/calibox-cronet-helper
     expand: true
     file_info: { mode: 0755 }
+  - src: ${STAGE}/calibox-panel
+    dst: /usr/bin/calibox-panel
+    expand: true
+    file_info: { mode: 0755 }
+  - src: tools/release/calibox-panel.service
+    dst: /usr/lib/systemd/system/calibox-panel.service
+    file_info: { mode: 0644 }
   - src: tools/release/calibox-core.service
     dst: /usr/lib/systemd/system/calibox-core.service
     file_info: { mode: 0644 }

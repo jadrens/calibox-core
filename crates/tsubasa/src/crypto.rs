@@ -43,8 +43,11 @@ pub const CAP_312: u64 = 1 << 15;
 pub const CAP_TWO_KEYS: u64 = 1 << 16;
 /// Capability bit: TLS 1.3 handshake answer over FakeTCP may be cut at any segment boundary.
 pub const CAP_ANY_CUT: u64 = 1 << 20;
+/// Capability bit: reads a reception report in its short form (`PROTOCOL.md` §5.3 bit 25).
+pub const CAP_BRIEF: u64 = 1 << 25;
 /// Default capabilities announced by this build.
-pub const CAPABILITIES: u64 = CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_TWO_KEYS | CAP_ANY_CUT;
+pub const CAPABILITIES: u64 =
+    CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
 
 /// Minimum wire length of a generated handshake datagram.
 pub const HANDSHAKE_MIN_LEN: usize = 128;
@@ -1026,6 +1029,27 @@ impl Session {
             ReplayVerdict::Duplicate => Err(CryptoError::Replay.into()),
             ReplayVerdict::TooOld => Err(CryptoError::ReplayTooOld.into()),
         }
+    }
+
+    /// The counter of the last packet sealed for `path` whose number ends in the
+    /// three bytes `low`, if one has gone.
+    pub fn sent_counter(&self, path: u8, low: u32) -> Option<u64> {
+        let st = self.state.lock();
+        let ph = usize::from(st.upgraded);
+        let last = st.send_num[ph].get(path as usize)?.checked_sub(1)?;
+        let behind = last.wrapping_sub(u64::from(low)) & 0xff_ffff;
+        let num = last.checked_sub(behind)?;
+        Some(((ph as u64) << 63) | (u64::from(path) << PATH_SHIFT) | num)
+    }
+
+    /// Reports whether `ctr` names a packet counter already sealed on `path`.
+    pub fn was_sent(&self, path: u8, ctr: u64) -> bool {
+        let (upgraded, ctr_path, number) = parse_counter(ctr);
+        if ctr_path != path || (path as usize) >= MAX_PATHS {
+            return false;
+        }
+        let st = self.state.lock();
+        number < st.send_num[usize::from(upgraded)][path as usize]
     }
 
     /// Upgrades the session to phase-1 post-quantum keys using the shared secret and transcript.

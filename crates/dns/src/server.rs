@@ -108,13 +108,15 @@ impl Resolver {
             filter: answer_filter.clone(),
         };
         let lab = config.lab.clone();
-        let pool_for = |ns: &[String]| {
-            upstream::UpstreamPool::new_with_policy(
+        let mut health = upstream::ServerHealthMap::default();
+        let mut pool_for = |ns: &[String]| {
+            upstream::UpstreamPool::new_with_health(
                 ns,
                 &base_ns,
                 iface,
                 policy.clone(),
                 lab.clone(),
+                &mut health,
             )
         };
         let upstream = pool_for(&config.ns)?;
@@ -298,6 +300,9 @@ impl Resolver {
     pub fn on_network_changed(&self) {
         self.quic.expire();
         self.flush_answers();
+        self.upstream.forget_health();
+        self.proxy_server_upstream.forget_health();
+        self.update_upstream.forget_health();
     }
 
     fn usable(&self, ip: IpAddr) -> bool {

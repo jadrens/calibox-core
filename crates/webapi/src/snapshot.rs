@@ -200,7 +200,8 @@ pub(super) fn proxies(mut value: Value) -> Result<Value, ControlError> {
         let fields = proxy.as_object_mut().ok_or(ControlError::Internal)?;
         fields.retain(|key, value| match key.as_str() {
             "name" | "type" | "now" | "fixed" | "icon" | "providerName" | "dialer-proxy"
-            | "testUrl" | "expectedStatus" => value.is_string(),
+            | "testUrl" | "expectedStatus" | "transport" => value.is_string(),
+            "layer" => matches!(value.as_str(), Some("l3" | "l4ut" | "l4t")),
             "switch-behavior" => matches!(
                 value.as_str(),
                 Some("reset-conn" | "keep-conn" | "trans-conn")
@@ -292,6 +293,17 @@ mod tests {
         );
         assert!(out["Proxy"].get("secret").is_none());
         assert!(out["Invalid"].get("switch-behavior").is_none());
+    }
+
+    #[test]
+    fn proxies_whitelist_keeps_transport_and_layer() {
+        let input = json!({
+            "node": { "transport": "adtp-ftcp-tls", "layer": "l4ut" },
+            "bad": { "transport": { "type": "ws", "config": {} }, "layer": "l7" }
+        });
+        let out = proxies(input.clone()).unwrap();
+        assert_eq!(out["node"], input["node"]);
+        assert_eq!(out["bad"], json!({}));
     }
 
     #[test]

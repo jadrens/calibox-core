@@ -34,6 +34,8 @@ const SEND_RING: usize = 1 << 14;
 const LOSS_TAU: Duration = Duration::from_secs(15);
 const MIN_LOSS_PACKETS: f64 = 50.0;
 const DEFAULT_MSS: usize = 1200;
+/// The longest hold a report can state. One held for longer measures no round trip.
+const MAX_HOLD: Duration = Duration::from_micros(u32::MAX as u64);
 
 /// What the receiving end reports about one path.
 #[derive(Clone, Copy, Debug, Default)]
@@ -196,6 +198,8 @@ pub(crate) struct EstimatorInner {
     epoch: Option<Instant>,
 
     owd: WindowedMin,
+    /// Shortest raw round trip of the last ten to twenty seconds.
+    least: WindowedMin,
     pub(crate) queue: Duration,
 
     pub(crate) last: Ack,
@@ -232,6 +236,7 @@ impl EstimatorInner {
             held_at: None,
             epoch,
             owd: WindowedMin::new(Duration::from_secs(10)),
+            least: WindowedMin::new(Duration::from_secs(10)),
             queue: Duration::ZERO,
             last: Ack::default(),
             have_last: false,
@@ -308,8 +313,8 @@ impl EstimatorInner {
         let got = (a.packets - self.last.packets).saturating_add(self.late);
         let arrived = got.min(sent);
         self.late = got - arrived;
-        self.fated += sent;
-        self.lost += sent - arrived;
+        self.fated = self.fated.saturating_add(sent);
+        self.lost = self.lost.saturating_add(sent - arrived);
         let share = arrived as f64 / sent as f64;
 
         if self.sent.is_empty() {
@@ -484,7 +489,11 @@ impl Estimator {
 
         let si_opt = g.sent_index(ack.ctr).and_then(|idx| {
             let si = g.sent[idx];
-            if si.told { None } else { Some((idx, si)) }
+            if si.told || ack.hold >= MAX_HOLD {
+                None
+            } else {
+                Some((idx, si))
+            }
         });
 
         let epoch = g.epoch;
@@ -512,12 +521,8 @@ impl Estimator {
                 sample.queue = ns_to_duration(owd_ns - owd_min_ns);
                 g.queue = sample.queue;
                 rs.rtt = rtt;
-                let base = if g.rate.min_rtt.is_zero() || rtt < g.rate.min_rtt {
-                    rtt
-                } else {
-                    g.rate.min_rtt
-                };
-                rs.out = base + sample.queue;
+                let base = g.least.add(rtt.as_nanos() as i128, now);
+                rs.out = ns_to_duration(base).saturating_add(sample.queue);
                 rs.queue = sample.queue;
                 g.rate.cr_rtt(rs.out);
             }
@@ -1132,5 +1137,49 @@ mod tests {
         assert!((0.099..=0.101).contains(&l2));
         tl.reset();
         assert!(!tl.loss().2);
+    }
+
+    #[test]
+    fn a_queue_on_the_way_back_is_no_queue_of_the_senders() {
+        // 10 MB/s and 40 ms there and back; from the third second on every report waits
+        // 60 ms more behind an upload.
+        let start = Instant::now();
+        let mut e = Rate::new(1200);
+        let mut delivered = 0u64;
+        for i in 0..2000u64 {
+            let late = if i > 600 { ms(60) } else { Duration::ZERO };
+            delivered += 50_000;
+            let rs = RateSample {
+                rate: 10e6,
+                prior_delivered: delivered.saturating_sub(400_000),
+                rtt: ms(40) + late,
+                out: ms(40),
+                ..RateSample::default()
+            };
+            e.fate_of(PHASE_UNCOUNTED, 50_000.0, 0.0);
+            e.on_ack(start + ms(5 * i), delivered, rs, 400_000);
+            assert!(i < 50 || e.mode != BbrMode::ProbeRTT);
+        }
+        assert_eq!(e.min_rtt, ms(40));
+        let waits = e.unheard() as f64 / 600_000.0;
+        assert!((0.95..1.3).contains(&waits), "{waits}");
+        assert!(e.cwnd() >= 1_000_000);
+
+        // Then hardly anything arrives any more, and its reports come two seconds late:
+        // the window does not grow by what the path once took.
+        let end = start + ms(10_000);
+        for i in 0..60u64 {
+            delivered += 1_000;
+            let rs = RateSample {
+                rate: 1e4,
+                prior_delivered: delivered.saturating_sub(1_000),
+                rtt: ms(2040),
+                out: ms(40),
+                ..RateSample::default()
+            };
+            e.fate_of(PHASE_UNCOUNTED, 1_000.0, 0.0);
+            e.on_ack(end + ms(100 * i), delivered, rs, 400_000);
+        }
+        assert!(e.unheard() <= 50_000, "{}", e.unheard());
     }
 }

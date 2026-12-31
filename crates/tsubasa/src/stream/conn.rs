@@ -49,6 +49,9 @@ const PACING_QUANTUM: Duration = Duration::from_millis(1);
 const MIN_PACKET_BYTES: usize = 256;
 const NO_PACKET_POLL: Duration = Duration::from_millis(20);
 const DEFAULT_SEND_BUFFER: usize = 8 << 20;
+/// The least of the send buffer that a stream with something to send may use.
+const LEAST_SEND_SHARE: usize = 32 << 10;
+const KEPT_GONE: usize = 1024;
 const DEFAULT_MAX_ACK_DELAY: Duration = Duration::from_millis(5);
 const DEFAULT_MAX_STREAMS: usize = 1024;
 const ACCEPT_QUEUE_CAP: usize = 64;
@@ -140,6 +143,7 @@ pub struct Stats {
 struct GoneStream {
     at: Instant,
     high: u64,
+    max: u64,
 }
 
 struct SharedState {
@@ -152,23 +156,20 @@ struct SharedState {
     snap: Stats,
     conn_consumed_base: u64,
     forgotten: HashMap<u64, GoneStream>,
+    /// The numbers in `forgotten`, the oldest first.
+    gone_order: VecDeque<u64>,
 }
 
 struct Inbox {
     q: VecDeque<Vec<u8>>,
     bytes: u64,
-    spare: Vec<Vec<u8>>,
-    #[allow(dead_code)]
-    spare_limit: usize,
 }
 
 impl Inbox {
-    fn new(spare_limit: usize) -> Self {
+    fn new() -> Self {
         Self {
             q: VecDeque::new(),
             bytes: 0,
-            spare: Vec::new(),
-            spare_limit,
         }
     }
 
@@ -177,10 +178,7 @@ impl Inbox {
             return false;
         }
         self.bytes += p.len() as u64;
-        let mut buf = self.spare.pop().unwrap_or_default();
-        buf.clear();
-        buf.extend_from_slice(p);
-        self.q.push_back(buf);
+        self.q.push_back(p.to_vec());
         self.q.len() == 1
     }
 
@@ -220,6 +218,8 @@ pub struct StreamConn {
     inbox_notify: Notify,
     wake_notify: Notify,
     ping_flag: AtomicBool,
+    /// What is on its way will not arrive (`astray`).
+    astray_flag: AtomicBool,
     closed_flag: AtomicBool,
     closed_notify: Notify,
     dg_wait: AtomicBool,
@@ -233,7 +233,6 @@ impl StreamConn {
     pub fn new(mut cfg: Config) -> Arc<Self> {
         cfg.apply_defaults();
         let next_id = if cfg.client { 1 } else { 2 };
-        let spare_limit = (cfg.conn_window / (8 * 1400)) as usize;
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE_CAP);
 
         let conn = Arc::new(Self {
@@ -248,11 +247,13 @@ impl StreamConn {
                 snap: Stats::default(),
                 conn_consumed_base: 0,
                 forgotten: HashMap::new(),
+                gone_order: VecDeque::new(),
             }),
-            inbox: Mutex::new(Inbox::new(spare_limit.max(64))),
+            inbox: Mutex::new(Inbox::new()),
             inbox_notify: Notify::new(),
             wake_notify: Notify::new(),
             ping_flag: AtomicBool::new(false),
+            astray_flag: AtomicBool::new(false),
             closed_flag: AtomicBool::new(false),
             closed_notify: Notify::new(),
             dg_wait: AtomicBool::new(false),
@@ -370,6 +371,13 @@ impl StreamConn {
         self.wake_notify.notify_one();
     }
 
+    /// Is `ping` where what this end has on its way will not arrive, as the path that it
+    /// went by is gone: it is sent again at once.
+    pub fn astray(&self) {
+        self.astray_flag.store(true, Ordering::Release);
+        self.ping();
+    }
+
     /// Returns the maximum payload size allowed for a single datagram.
     pub fn max_datagram(&self) -> usize {
         (self.cfg.max_packet)().saturating_sub(DATAGRAM_OVERHEAD)
@@ -410,6 +418,8 @@ struct Driver {
     pn: u64,
     unacked: VecDeque<SentPacket>,
     listed: usize,
+    /// Nothing numbered below this is on its way any more (`flight_gone`).
+    gone_below: u64,
 
     path: Arc<cc::Estimator>,
     pv: cc::View,
@@ -433,6 +443,8 @@ struct Driver {
     ack_now: bool,
 
     conn_peer_max: u64,
+    /// What each stream may hold unsent now.
+    send_share: usize,
     peer_window: u64,
     conn_told: bool,
     windows_due: bool,
@@ -453,7 +465,6 @@ struct Driver {
     fed: Vec<Arc<StreamInner>>,
     freed: Vec<Vec<u8>>,
     spare: Vec<Vec<u8>>,
-    #[allow(dead_code)]
     spare_limit: usize,
     head_len: usize,
 
@@ -546,6 +557,9 @@ async fn run_driver(conn: Arc<StreamConn>) {
         }
         let now = Instant::now();
         driver.look();
+        if conn.astray_flag.swap(false, Ordering::AcqRel) {
+            driver.flight_gone(now);
+        }
         driver.on_timers(now);
         if conn.closed_flag.load(Ordering::Acquire) {
             break;
@@ -581,11 +595,13 @@ impl Driver {
         let spare_limit = ((conn.cfg.conn_window / (8 * 1400)) as usize).max(64);
         let ack_delay = conn.cfg.max_ack_delay;
         let conn_recv_max = conn.cfg.conn_window;
+        let send_share = conn.cfg.send_buffer;
         Self {
             conn,
             pn: 0,
             unacked: VecDeque::new(),
             listed: 0,
+            gone_below: 0,
             path,
             pv,
             fated,
@@ -606,6 +622,7 @@ impl Driver {
             ack_due: None,
             ack_now: false,
             conn_peer_max: DEFAULT_CONN_WINDOW,
+            send_share,
             peer_window: DEFAULT_STREAM_WINDOW,
             conn_told: false,
             windows_due,
@@ -723,10 +740,18 @@ impl Driver {
             }
         }
         if v.fated > self.fated {
-            let n = (v.fated - self.fated) as usize;
-            let lost = v.lost.saturating_sub(self.lost_seen) as usize;
+            let delta_fated = v.fated - self.fated;
+            let delta_lost = v.lost.saturating_sub(self.lost_seen).min(delta_fated);
+            let (n, lost) = if delta_fated > usize::MAX as u64 {
+                let s = 2 * crate::stream::stripe::LOSS_SPAN;
+                let sl = ((delta_lost as u128 * s as u128) + (delta_fated as u128 / 2))
+                    / (delta_fated as u128);
+                (s, (sl as usize).min(s))
+            } else {
+                (delta_fated as usize, delta_lost as usize)
+            };
             self.loss.fates(n, lost);
-            self.lost_count += lost as u64;
+            self.lost_count = self.lost_count.saturating_add(delta_lost);
             self.fated = v.fated;
             self.lost_seen = v.lost;
         }
@@ -1184,6 +1209,30 @@ impl Driver {
         }
     }
 
+    /// Gives up what is on its way: it is made good on the path that there is now.
+    fn flight_gone(&mut self, now: Instant) {
+        self.gone_below = self.pn + 1;
+        self.pto_count = 0;
+        if let Some(open) = self.open {
+            self.stripe_close(open, now, 0.0);
+        }
+        let mut firsts = Vec::new();
+        for s in self.stripes.iter_mut().filter(|s| !s.done) {
+            s.fly = 0;
+            s.rep_fly = 0;
+            firsts.push(s.first);
+        }
+        for first in firsts {
+            self.touch(first);
+        }
+        self.stripes_review(now);
+    }
+
+    /// The number below which the far end waits for nothing more.
+    fn passed(&self) -> u64 {
+        self.far.settled.max(self.gone_below)
+    }
+
     // ---- tally handling ----
 
     fn recv_next(&mut self) -> u64 {
@@ -1194,7 +1243,10 @@ impl Driver {
             self.arr.next = 1;
         }
         while self.arr.next <= self.arr.top && self.store.got(self.arr.next) {
-            self.arr.next += 1;
+            let Some(next) = self.arr.next.checked_add(1) else {
+                break;
+            };
+            self.arr.next = next;
         }
         self.arr.next
     }
@@ -1229,7 +1281,8 @@ impl Driver {
         if pn < first {
             return None;
         }
-        self.unacked.get((pn - first) as usize)
+        let idx = usize::try_from(pn - first).ok()?;
+        self.unacked.get(idx)
     }
 
     fn on_tally(&mut self, t: &Tally, now: Instant) {
@@ -1257,9 +1310,10 @@ impl Driver {
     }
 
     fn settle_unacked(&mut self, t: &Tally) {
+        let below = self.passed().max(t.next); // below next all has arrived
         let mut sent = 0usize;
         while let Some(p) = self.unacked.front() {
-            if p.pn >= t.settled {
+            if p.pn >= below {
                 break;
             }
             sent += p.size;
@@ -1271,7 +1325,8 @@ impl Driver {
     fn stripes_held(&mut self, t: &Tally, now: Instant) {
         let mut named_idx = 0usize;
         let last = t.stripes.last().map_or(0, |s| s.first);
-        let limit = t.settled.max(t.next);
+        let passed = self.passed();
+        let limit = passed.max(t.next);
 
         let mut acked_frames = Vec::new();
         let mut touched_firsts = Vec::new();
@@ -1329,11 +1384,11 @@ impl Driver {
                             }
                         }
                     }
-                    s.fly = s.members.len() - s.members.partition_point(|m| m.pn < t.settled);
-                    s.rep_fly = s.rep_pns.len() - s.rep_pns.partition_point(|&pn| pn < t.settled);
+                    s.fly = s.members.len() - s.members.partition_point(|m| m.pn < passed);
+                    s.rep_fly = s.rep_pns.len() - s.rep_pns.partition_point(|&pn| pn < passed);
                     touched_firsts.push(s.first);
                 }
-            } else if s.first < t.settled && (!t.more || s.first < last) {
+            } else if s.first < passed && (!t.more || s.first < last) {
                 let below = s.members.partition_point(|m| m.pn < t.next);
                 s.got = below.min(s.k);
                 s.rep_got = 0;
@@ -1345,8 +1400,8 @@ impl Driver {
                         }
                     }
                 }
-                s.fly = s.members.len() - s.members.partition_point(|m| m.pn < t.settled);
-                s.rep_fly = s.rep_pns.len() - s.rep_pns.partition_point(|&pn| pn < t.settled);
+                s.fly = s.members.len() - s.members.partition_point(|m| m.pn < passed);
+                s.rep_fly = s.rep_pns.len() - s.rep_pns.partition_point(|&pn| pn < passed);
                 touched_firsts.push(s.first);
             }
         }
@@ -1440,11 +1495,13 @@ impl Driver {
     fn on_repair(&mut self, f: &Frame<'_>, now: Instant) {
         let first = f.off;
         let span = f.max;
-        let k = f.id as usize;
         self.repairs_in += 1;
         if first != 0 && first < self.store.base {
             self.repairs_late += 1;
         }
+        let Ok(k) = usize::try_from(f.id) else {
+            return;
+        };
         if !(1..=STRIPE_MAX).contains(&k)
             || span >= MAX_STRIPE_SPAN
             || (k as u64) > span + 1
@@ -1779,10 +1836,16 @@ impl Driver {
                     }
                 }
                 F_STREAM => {
+                    let Some(end) = f.off.checked_add(f.data.len() as u64) else {
+                        if let Some(s) = self.peer_stream(f.id) {
+                            self.reset_stream(&s, 2);
+                        }
+                        continue;
+                    };
                     if let Some(s) = self.peer_stream(f.id) {
-                        self.on_stream_data(&s, f.off, f.data, f.fin);
+                        self.on_stream_data(&s, f.off, end, f.data, f.fin);
                     } else {
-                        self.late_data(f.id, f.off.saturating_add(f.data.len() as u64));
+                        self.late_data(f.id, end);
                     }
                 }
                 F_OPEN => {
@@ -1903,27 +1966,27 @@ impl Driver {
         Some(s)
     }
 
-    fn on_stream_data(&mut self, s: &Arc<StreamInner>, off: u64, data: &[u8], fin: bool) {
-        let end = off.saturating_add(data.len() as u64);
+    fn on_stream_data(&mut self, s: &Arc<StreamInner>, off: u64, end: u64, data: &[u8], fin: bool) {
         let mut reset_code = None;
         {
             let mut st = s.state.lock();
+            let slack = DEFAULT_STREAM_WINDOW
+                .max(self.conn.cfg.stream_window)
+                .saturating_sub(self.conn.cfg.stream_window);
+            let max_end = st.recv_max.saturating_add(slack);
             if st.reset_recv || st.reset_sent {
-                if end > st.recv_high {
-                    self.conn_recvd += end - st.recv_high;
+                if end <= max_end && end > st.recv_high {
+                    self.conn_recvd = self.conn_recvd.saturating_add(end - st.recv_high);
                     st.recv_high = end;
                 }
                 st.write_off();
                 return;
             }
-            let slack = DEFAULT_STREAM_WINDOW
-                .max(self.conn.cfg.stream_window)
-                .saturating_sub(self.conn.cfg.stream_window);
-            if end > st.recv_max.saturating_add(slack) {
+            if end > max_end {
                 reset_code = Some(2);
             } else {
                 if end > st.recv_high {
-                    self.conn_recvd += end - st.recv_high;
+                    self.conn_recvd = self.conn_recvd.saturating_add(end - st.recv_high);
                     st.recv_high = end;
                 }
                 if st.read_closed && end > st.recv_next && !data.is_empty() {
@@ -1940,8 +2003,9 @@ impl Driver {
                         } else {
                             let start = (st.recv_next - off) as usize;
                             st.deliver(&data[start..]);
-                            while !st.segs.is_empty() && st.segs[0].off <= st.recv_next {
-                                let sg = st.segs.remove(0);
+                            while st.segs.front().is_some_and(|sg| sg.off <= st.recv_next)
+                                && let Some(sg) = st.segs.pop_front()
+                            {
                                 let e = sg.off.saturating_add(sg.b.len() as u64);
                                 if e > st.recv_next {
                                     let seg_start = (st.recv_next - sg.off) as usize;
@@ -2181,14 +2245,18 @@ impl Driver {
             { self.conn.shared.lock().streams.values().cloned().collect() };
         let mut consumed = 0u64;
         let mut resets = Vec::new();
+        let mut filling = 0usize;
+        let share = self.send_share;
         for s in &streams {
             let mut st = s.state.lock();
+            st.send_buffer = share;
             if st.want_reset && !st.reset_sent {
                 resets.push((Arc::clone(s), st.reset_code));
             }
-            consumed += st.consumed;
+            consumed = consumed.saturating_add(st.consumed);
             if !st.reset_sent && !st.reset_recv {
                 self.backlog += st.fin_off().saturating_sub(st.send_next);
+                filling += usize::from(!st.send_q.is_empty());
             }
             st.reader_pace(now, rtt);
             st.step = renew;
@@ -2211,13 +2279,14 @@ impl Driver {
                 });
             }
         }
+        self.send_share = share_of(self.conn.cfg.send_buffer, filling);
         for (s, code) in resets {
             self.reset_stream(&s, code);
         }
         let sh = self.conn.shared.lock();
         let dg_bytes: u64 = sh.dg_out.iter().map(|d| d.data.len() as u64).sum();
         self.backlog += dg_bytes;
-        self.conn_consumed = sh.conn_consumed_base + consumed;
+        self.conn_consumed = sh.conn_consumed_base.saturating_add(consumed);
         drop(sh);
 
         let next = self.conn_consumed.saturating_add(self.conn.cfg.conn_window);
@@ -2716,27 +2785,47 @@ impl Driver {
     fn reap(&mut self) {
         let mut sh = self.conn.shared.lock();
         let now = Instant::now();
+        let slack = DEFAULT_STREAM_WINDOW
+            .max(self.conn.cfg.stream_window)
+            .saturating_sub(self.conn.cfg.stream_window);
         let mut done_ids = Vec::new();
         for (&id, s) in &sh.streams {
             let st = s.state.lock();
             if st.finished() {
-                done_ids.push((id, st.consumed, st.recv_high));
+                done_ids.push((
+                    id,
+                    st.consumed,
+                    st.recv_high,
+                    st.recv_max.saturating_add(slack),
+                ));
             }
         }
-        for (id, consumed, high) in done_ids {
-            sh.conn_consumed_base += consumed;
+        for (id, consumed, high, max) in done_ids {
+            sh.conn_consumed_base = sh.conn_consumed_base.saturating_add(consumed);
             sh.streams.remove(&id);
-            sh.forgotten.insert(id, GoneStream { at: now, high });
+            sh.forgotten.insert(id, GoneStream { at: now, high, max });
+            sh.gone_order.push_back(id);
         }
-        if sh.forgotten.len() > 1024 {
-            sh.forgotten
-                .retain(|_, g| now.saturating_duration_since(g.at) < Duration::from_secs(60));
+        // The last ones stay however long: what opens one of them can still be
+        // rebuilt when a line that was cut for minutes is back.
+        while sh.gone_order.len() > KEPT_GONE {
+            let id = sh.gone_order[0];
+            if sh
+                .forgotten
+                .get(&id)
+                .is_some_and(|g| now.saturating_duration_since(g.at) < Duration::from_secs(60))
+            {
+                break;
+            }
+            sh.forgotten.remove(&id);
+            sh.gone_order.pop_front();
         }
     }
 
     fn late_data(&mut self, id: u64, end: u64) {
         let mut sh = self.conn.shared.lock();
         let delta = if let Some(g) = sh.forgotten.get_mut(&id)
+            && end <= g.max
             && end > g.high
         {
             let d = end - g.high;
@@ -2746,10 +2835,16 @@ impl Driver {
             0
         };
         if delta > 0 {
-            sh.conn_consumed_base += delta;
-            self.conn_recvd += delta;
+            sh.conn_consumed_base = sh.conn_consumed_base.saturating_add(delta);
+            self.conn_recvd = self.conn_recvd.saturating_add(delta);
         }
     }
+}
+
+/// What each of `filling` streams may hold unsent of the connection's `buffer`. By
+/// stream alone, many downloads of one client would take many times the buffer.
+fn share_of(buffer: usize, filling: usize) -> usize {
+    (buffer / filling.max(1)).max(LEAST_SEND_SHARE.min(buffer))
 }
 
 fn member_of(pn: u64, frames: &[Frame<'_>]) -> (u64, usize) {
@@ -2805,4 +2900,78 @@ fn parse_owned_body(raw: &[u8], skip_reports: usize) -> Vec<OwnedFrame> {
             tally: f.tally.clone(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::wire::{append_reset, append_stream, put_uv};
+
+    #[tokio::test]
+    async fn stream_window_and_late_offset_bounds() {
+        let est = Arc::new(cc::Estimator::new());
+        let path_est = Arc::clone(&est);
+        let cfg = Config {
+            client: false,
+            send: Arc::new(|_, _| Ok(())),
+            overhead: 0,
+            path: Arc::new(move || Arc::clone(&path_est)),
+            reporting: None,
+            max_packet: Arc::new(|| 1200),
+            stream_window: 0,
+            conn_window: 0,
+            send_buffer: 0,
+            max_ack_delay: Duration::ZERO,
+            max_streams: 0,
+            reserve: None,
+            tail_repair: false,
+            idle_timeout: Duration::ZERO,
+            keepalive: Duration::ZERO,
+            resume: None,
+        };
+        let conn = StreamConn::new(cfg);
+        conn.closed_flag.store(true, Ordering::Release);
+
+        let mut driver = Driver::new(Arc::clone(&conn));
+        let now = Instant::now();
+
+        let mut p1 = Vec::new();
+        put_uv(&mut p1, 1);
+        put_uv(&mut p1, 0);
+        append_stream(&mut p1, 1, 0, b"ping", false);
+        append_reset(&mut p1, 1, 1);
+        driver.on_packet(p1, now);
+        assert_eq!(driver.conn_recvd, 4);
+
+        let mut p2 = Vec::new();
+        put_uv(&mut p2, 2);
+        put_uv(&mut p2, 0);
+        append_stream(&mut p2, 1, u64::MAX - 8, b"1234", false);
+        driver.on_packet(p2, now);
+        assert_eq!(driver.conn_recvd, 4);
+
+        let mut p3 = Vec::new();
+        put_uv(&mut p3, 3);
+        put_uv(&mut p3, 0);
+        append_stream(&mut p3, 3, u64::MAX - 1, b"abcd", false);
+        driver.on_packet(p3, now);
+        assert_eq!(driver.conn_recvd, 4);
+
+        if let Some(s1) = driver.get_stream(1) {
+            let mut st = s1.state.lock();
+            st.reset_sent = true;
+            st.reset_acked = true;
+            st.read_closed = true;
+        }
+        driver.reap();
+        assert_eq!(conn.shared.lock().conn_consumed_base, 4);
+
+        let mut p4 = Vec::new();
+        put_uv(&mut p4, 4);
+        put_uv(&mut p4, 0);
+        append_stream(&mut p4, 1, u64::MAX - 16, b"late", false);
+        driver.on_packet(p4, now);
+        assert_eq!(driver.conn_recvd, 4);
+        assert_eq!(conn.shared.lock().conn_consumed_base, 4);
+    }
 }

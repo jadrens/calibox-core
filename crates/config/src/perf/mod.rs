@@ -246,6 +246,9 @@ pub struct ResolvedPerf {
     pub tcp_send_buffer_bytes: usize,
     pub udp_recv_buffer_bytes: usize,
     pub udp_send_buffer_bytes: usize,
+    /// Set in the config, not taken from the profile.
+    pub udp_recv_buffer_fixed: bool,
+    pub udp_send_buffer_fixed: bool,
     // UDP session queues & FullCone NAT tuning
     pub udp_session_idle_secs: u64,
     pub udp_channel_capacity: usize,
@@ -635,6 +638,8 @@ impl PerfConfig {
             tcp_send_buffer_bytes: tcp_send_buffer_kb * 1024,
             udp_recv_buffer_bytes: udp_recv_buffer_kb * 1024,
             udp_send_buffer_bytes: udp_send_buffer_kb * 1024,
+            udp_recv_buffer_fixed: matches!(self.udp_recv_buffer_kb, Set(_)),
+            udp_send_buffer_fixed: matches!(self.udp_send_buffer_kb, Set(_)),
             udp_session_idle_secs: self
                 .udp_session_idle_secs
                 .unwrap_or(d.udp_session_idle_secs),

@@ -25,6 +25,7 @@ use crate::wire::{
 };
 
 use super::connection::AdtpConnection;
+use super::datagram::DatagramQueue;
 use super::driver::{ConnDriver, ConnInitParams};
 use super::types::{
     ConnectionStats, DATAGRAM_RX_QUEUE, InboundPkt, RecvErrorAction, classify_recv_error,
@@ -495,6 +496,10 @@ async fn run_server_demux(
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
         let (datagram_tx, datagram_rx) = mpsc::channel(DATAGRAM_RX_QUEUE);
+        let datagram_queue = Arc::new(DatagramQueue::new(
+            config.perf.conn_window,
+            Arc::new(tokio::sync::Notify::new()),
+        ));
 
         let stats = Arc::new(RwLock::new(ConnectionStats {
             cid,
@@ -550,6 +555,7 @@ async fn run_server_demux(
             stats: Arc::clone(&stats),
             accept_stream_tx,
             datagram_tx,
+            datagram_queue: Arc::clone(&datagram_queue),
             local_max_streams: config.max_streams,
             on_close: Some(Box::new(move |dead_cid| {
                 let empty = {
@@ -576,6 +582,7 @@ async fn run_server_demux(
                 Some(keys) if hdr.flags & FLAG_ENCRYPTED != 0 => keys.c2s_early,
                 _ => DirectionKeys::none(),
             }),
+            initial_rtt_us: None,
         });
         tokio::spawn(driver.run(inbound_rx, cmd_rx));
 
@@ -583,6 +590,7 @@ async fn run_server_demux(
             cid,
             mode: selected_mode,
             cmd_tx,
+            datagram_tx: datagram_queue,
             accept_stream_rx: Arc::new(tokio::sync::Mutex::new(accept_stream_rx)),
             datagram_rx: Arc::new(tokio::sync::Mutex::new(datagram_rx)),
             dgram_mux: Arc::new(std::sync::OnceLock::new()),

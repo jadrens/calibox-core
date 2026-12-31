@@ -11,8 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use aes::Aes128;
-use aes::cipher::{BlockEncrypt, KeyInit};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
@@ -27,6 +25,7 @@ use super::shape::{Part, Shape, Shapes, initial_frames, noise};
 use super::veil::{self, SEAL_OVERHEAD, Short, Veil};
 use super::{Cid, MAX_CID, MAX_INITIALS, MIN_CID, Note, is_data, tls};
 use crate::clock::Instant;
+use crate::crypto::AesBlock;
 
 /// Peers that opened a path but have not shown that they receive our answers.
 const MAX_FRESH: usize = 4096;
@@ -185,7 +184,7 @@ pub(super) struct Server {
     warned: Mutex<Option<Instant>>,
     /// Derived from the PSKs, so that connection IDs stay valid over a restart.
     secret: [u8; 32],
-    cid_cipher: Aes128,
+    cid_cipher: AesBlock,
     table: RwLock<Table>,
     moved: Mutex<Pending>,
     any_moved: AtomicBool,
@@ -195,7 +194,7 @@ impl Server {
     pub(super) fn new(psks: &[[u8; 32]]) -> Self {
         let secret = blake3::derive_key("calibox adtp-udp-quic connection id", psks.as_flattened());
         let cid_key = blake3::derive_key("calibox adtp-udp-quic cid header", &secret);
-        let cid_cipher = Aes128::new_from_slice(&cid_key[..16]).expect("16-byte key");
+        let cid_cipher = AesBlock::new(&cid_key[..16]);
         let shape = blake3::derive_key("calibox adtp-udp-quic shape", &secret);
         Self {
             veils: psks.iter().map(|psk| Veil::new(psk, true)).collect(),
@@ -228,10 +227,10 @@ impl Server {
     }
 
     fn cid_round(&self, round: u8, half: u16) -> u16 {
-        let mut block = aes::Block::default();
+        let mut block = [0; 16];
         block[0] = round;
         block[1..3].copy_from_slice(&half.to_be_bytes());
-        self.cid_cipher.encrypt_block(&mut block);
+        let block = self.cid_cipher.encrypt(block);
         u16::from_be_bytes([block[0], block[1]])
     }
 

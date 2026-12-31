@@ -100,7 +100,7 @@ impl FrameReader {
 
 type ParsedFrame = (usize, Option<Target>, Vec<u8>);
 
-fn try_parse_frame(buf: &[u8], with_addr: bool) -> Result<Option<ParsedFrame>> {
+pub(crate) fn try_parse_frame(buf: &[u8], with_addr: bool) -> Result<Option<ParsedFrame>> {
     let (addr, rest) = if with_addr {
         let Some((addr, rest)) = PACKET_ADDRESS.split(buf)? else {
             return Ok(None);

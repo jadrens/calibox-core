@@ -1422,12 +1422,16 @@ async fn e2e_dropped_streams_do_not_leak_connection_window() {
 }
 
 /// M2: `max_streams` is enforced on the opener, and unread datagrams are bounded.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn e2e_max_streams_and_datagram_queue_are_bounded() {
-    let mut srv_cfg = base_server_config("127.0.0.1:0".parse().unwrap());
+    let client_addr: SocketAddr = "127.0.0.1:42031".parse().unwrap();
+    let srv_addr: SocketAddr = "127.0.0.1:42032".parse().unwrap();
+    let (client_carrier, server_carrier) =
+        SimEndpoint::pair(client_addr, srv_addr, 0.0, 0.0, 0, 0.0);
+
+    let mut srv_cfg = base_server_config(srv_addr);
     srv_cfg.max_streams = 4;
-    let listener = AdtpListener::bind(srv_cfg).await.unwrap();
-    let srv_addr = listener.local_addr();
+    let listener = AdtpListener::with_carrier(srv_cfg, server_carrier).unwrap();
     let srv_task = tokio::spawn(async move {
         let conn = listener.accept().await.unwrap();
         // Never reads datagrams until the flood is over.
@@ -1443,7 +1447,7 @@ async fn e2e_max_streams_and_datagram_queue_are_bounded() {
         n
     });
 
-    let pool = AdtpClientPool::new(base_client_config(srv_addr)).unwrap();
+    let pool = AdtpClientPool::with_carrier(base_client_config(srv_addr), client_carrier).unwrap();
     let conn = pool.connect().await.unwrap();
 
     let mut held = Vec::new();
@@ -1458,11 +1462,15 @@ async fn e2e_max_streams_and_datagram_queue_are_bounded() {
         "5th concurrent stream must be refused locally"
     );
 
-    for i in 0..5000u32 {
-        conn.send_datagram(Bytes::from(i.to_be_bytes().to_vec()))
-            .unwrap();
+    for batch in 0..100u32 {
+        for j in 0..25u32 {
+            let i = batch * 25 + j;
+            conn.send_datagram(Bytes::from(i.to_be_bytes().to_vec()))
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     held[0].write_all(b"done").await.unwrap();
     held[0].flush().await.unwrap();
 
@@ -1903,4 +1911,70 @@ async fn port_hopping_prevalidates_faketcp_and_udp_paths_with_zero_loss() {
     );
     conn.close(0, "done");
     remote.closed().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn e2e_carrier_send_error_requeue_keeps_datagram_queue_bounded() {
+    use bytes::{BufMut, BytesMut};
+
+    let max_queue_bytes = calibox_adtp::AdtpPerf::default().conn_window;
+    for mode in [AdtpMode::Fec, AdtpMode::Retransmit] {
+        let port = if mode == AdtpMode::Fec { 42301 } else { 42311 };
+        let (client_carrier, server_carrier, server_addr) = fault_pair(port);
+        let mut srv_cfg = base_server_config(server_addr);
+        srv_cfg.mode = mode;
+        let mut cli_cfg = base_client_config(server_addr);
+        cli_cfg.mode = mode;
+
+        let listener = AdtpListener::with_carrier(srv_cfg, server_carrier).unwrap();
+        let pool = AdtpClientPool::with_carrier(cli_cfg, client_carrier.clone()).unwrap();
+        let conn = pool.connect().await.unwrap();
+        let remote = listener.accept().await.unwrap();
+
+        let rx = tokio::spawn(async move {
+            let mut seqs = Vec::new();
+            let mut bytes = 0usize;
+            while let Ok(Ok(dg)) =
+                tokio::time::timeout(Duration::from_millis(500), remote.recv_datagram()).await
+            {
+                let seq = u64::from_be_bytes(dg[0..8].try_into().unwrap());
+                bytes += dg.len();
+                seqs.push(seq);
+            }
+            (seqs, bytes, remote)
+        });
+
+        client_carrier.fail_every.store(1, Ordering::Relaxed);
+        client_carrier.fail_budget.store(4, Ordering::Relaxed);
+
+        for seq in 0..5500u64 {
+            let mut b = BytesMut::with_capacity(1000);
+            b.put_u64(seq);
+            b.put_bytes(0x6c, 992);
+            conn.send_datagram(b.freeze()).unwrap();
+        }
+
+        let (seqs, received_bytes, remote) = rx.await.unwrap();
+        assert_eq!(client_carrier.failed_sends.load(Ordering::Relaxed), 4);
+        assert!(
+            received_bytes <= max_queue_bytes,
+            "{mode:?}: requeue_unsent delivered {received_bytes} B > {max_queue_bytes} B"
+        );
+        assert!(
+            received_bytes >= (max_queue_bytes * 3) / 4,
+            "{mode:?}: delivered too few bytes: {received_bytes}"
+        );
+        let min_seq = *seqs.iter().min().unwrap();
+        let max_seq = *seqs.iter().max().unwrap();
+        assert!(
+            min_seq >= 1200,
+            "{mode:?}: oldest datagrams should not survive requeue_unsent overflow, got min_seq={min_seq}"
+        );
+        assert_eq!(
+            max_seq, 5499,
+            "{mode:?}: newest datagram must arrive, got max_seq={max_seq}"
+        );
+        conn.close(0, "done");
+        remote.closed().await;
+    }
 }

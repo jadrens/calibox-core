@@ -1174,3 +1174,217 @@ fn a_controller_without_a_host_listens_on_both_families() {
     let ipv4 = "external-controller: '0.0.0.0:9091'\nsecret: x";
     assert_eq!(listen(ipv4), "0.0.0.0:9091");
 }
+
+#[test]
+fn share_links() {
+    let key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+    let id = "11111111-1111-4111-8111-111111111111";
+    let text = format!(
+        "# mixed\n\
+         vless://{id}@[2001:db8::1]:443?encryption=none&security=reality&type=tcp&sni=a.test&fp=chrome&pbk={key}&sid=00e1&flow=xtls-rprx-vision#R%20%E9%A6%99%E6%B8%AF\n\
+         VLESS://{id}@ws.test:443?security=tls&type=ws&path=%2Fp%3Fed%3D2048&host=h.test&sni=s.test&alpn=h2,http%2F1.1#ws\n\
+         vless://{id}@x.test:443?security=tls&type=xhttp&path=%2Fx&mode=packet-up&extra=%7B%22xPaddingBytes%22%3A%22100-200%22%7D#ws\n\
+         hy2://p%40ss:w@h.test:443,5000-6000/?insecure=1&obfs=salamander&obfs-password=o%2Bo+o#hop\n\
+         hysteria2://pw@h.test?sni=s.test#default-port\n\
+         tuic://{id}:p%3Aw@t.test:443?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=s.test#tuic\n\
+         anytls://pw@a.test:443/?sni=s.test#any\n\
+         ss://YWVzLTEyOC1nY206cHc@s.test:8388/?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dc.test#sip002\n\
+         ss://2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA%3D%3D@s.test:8388#ss2022\n\
+         ss://YWVzLTEyOC1nY206cHdAcy50ZXN0OjgzODg=#legacy\n\
+         tsubasa://pw@t.test:443?look=quic&sni=c.test#tsu\n\
+         tsubasa://pw@t.test:443?look=quic&ports=8443,9000-9001#tsu-ports\n\
+         trojan://pw@t.test:443#no\n\
+         vless://{id}@g.test:443?type=grpc#grpc\n\
+         vless://{id}@g.test:0#port\n"
+    );
+    let c = run(&text);
+    assert_eq!(
+        names(&c, "outbounds"),
+        [
+            "R 香港",
+            "ws",
+            "ws 2",
+            "hop",
+            "default-port",
+            "tuic",
+            "any",
+            "sip002",
+            "ss2022",
+            "legacy",
+            "tsu",
+            "tsu-ports"
+        ]
+    );
+    let reality = node(&c, "outbounds", "R 香港");
+    assert_eq!(reality["server"], "2001:db8::1");
+    assert_eq!(
+        reality["transport"],
+        json!({ "type": "reality", "config": {
+            "server-name": "a.test", "public-key": key, "short-id": "00e1",
+            "flow": "xtls-rprx-vision", "client-fingerprint": "chrome"
+        }})
+    );
+    assert_eq!(
+        node(&c, "outbounds", "ws")["transport"],
+        json!({ "type": "wss", "config": {
+            "path": "/p", "max-early-data": 2048, "headers": { "Host": "h.test" },
+            "tls": { "server-name": "s.test", "alpn": ["h2", "http/1.1"] }
+        }})
+    );
+    let xhttp = &node(&c, "outbounds", "ws 2")["transport"]["config"];
+    assert_eq!(xhttp["mode"], "packet-up");
+    assert_eq!(xhttp["x-padding-bytes"], "100-200");
+    let hop = node(&c, "outbounds", "hop");
+    assert_eq!(hop["password"], "p@ss:w");
+    assert_eq!(hop["port"], 443);
+    assert_eq!(hop["ext"]["hop-ports"], "443,5000-6000");
+    assert_eq!(hop["security"]["config"]["password"], "o+o+o");
+    assert_eq!(hop["tls"]["disable-cert-verify"], true);
+    assert_eq!(node(&c, "outbounds", "default-port")["port"], 443);
+    assert_eq!(node(&c, "outbounds", "tuic")["password"], "p:w");
+    assert_eq!(
+        node(&c, "outbounds", "sip002")["transport"],
+        json!({ "type": "tcp-plug-obfs", "config": { "mode": "http", "host": "c.test" } })
+    );
+    assert_eq!(node(&c, "outbounds", "ss2022")["type"], "ss2022");
+    assert_eq!(node(&c, "outbounds", "legacy")["server"], "s.test");
+    assert_eq!(node(&c, "outbounds", "tsu")["pq"], false);
+    let ports = node(&c, "outbounds", "tsu-ports");
+    assert_eq!(ports["port"], 8443);
+    assert_eq!(ports["servers"], json!(["t.test:9000", "t.test:9001"]));
+    assert!(ports.get("look-name").is_none());
+    assert!(warned(&c, "does not support trojan"));
+    assert!(warned(&c, "unsupported VLESS network grpc"));
+    assert!(warned(&c, "invalid port"));
+    assert!(!c.warnings.iter().any(|w| w.contains(id)));
+}
+
+const WG_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+const WG_PEER: &str = "/+8CAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+const WG_SHARED: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+
+/// What every format gives for the same node.
+fn wireguard_node(name: &str) -> Value {
+    json!({
+        "name": name, "type": "wireguard", "server": "192.0.2.7", "port": 51820,
+        "private-key": WG_KEY, "public-key": WG_PEER, "preshared-key": WG_SHARED,
+        "addresses": ["10.0.0.2", "fd00::2"], "reserved": [1, 2, 3], "mtu": 1408,
+        "persistent-keepalive": 25
+    })
+}
+
+#[test]
+fn wireguard_from_every_format() {
+    let peer = json!({
+        "address": "192.0.2.7", "port": 51820, "public_key": WG_PEER,
+        "pre_shared_key": WG_SHARED, "allowed_ips": ["0.0.0.0/0", "::/0"],
+        "persistent_keepalive_interval": 25, "reserved": [1, 2, 3]
+    });
+    let clash = json!({ "proxies": [
+        { "name": "wg", "type": "wireguard", "server": "192.0.2.7", "port": 51820,
+          "ip": "10.0.0.2/32", "ipv6": "fd00::2", "private-key": WG_KEY, "public-key": WG_PEER,
+          "pre-shared-key": WG_SHARED, "reserved": "AQID", "mtu": 1408,
+          "persistent-keepalive": 25 },
+        { "name": "peers", "type": "wireguard", "ip": "10.0.0.2", "ipv6": "fd00::2",
+          "private-key": WG_KEY, "mtu": 1408, "persistent-keepalive": 25,
+          "peers": [{ "server": "192.0.2.7", "port": 51820, "public-key": WG_PEER,
+            "pre-shared-key": WG_SHARED, "allowed-ips": ["0.0.0.0/0"], "reserved": [1, 2, 3] }] }
+    ]});
+    let c = run(&clash.to_string());
+    assert_eq!(node(&c, "outbounds", "wg"), &wireguard_node("wg"));
+    assert_eq!(node(&c, "outbounds", "peers"), &wireguard_node("peers"));
+
+    let sing_box = json!({
+        "outbounds": [
+            { "type": "wireguard", "tag": "old", "server": "192.0.2.7", "server_port": 51820,
+              "local_address": ["10.0.0.2/32", "fd00::2/128"], "private_key": WG_KEY,
+              "peer_public_key": WG_PEER, "pre_shared_key": WG_SHARED, "reserved": [1, 2, 3],
+              "mtu": 1408, "persistent_keepalive_interval": 25 }
+        ],
+        "endpoints": [
+            { "type": "wireguard", "tag": "wg", "address": ["10.0.0.2/32", "fd00::2/128"],
+              "private_key": WG_KEY, "mtu": 1408, "peers": [peer] },
+            { "type": "tailscale", "tag": "ts" }
+        ],
+        "route": { "final": "wg" }
+    });
+    let c = run(&sing_box.to_string());
+    assert_eq!(node(&c, "outbounds", "old"), &wireguard_node("old"));
+    assert_eq!(node(&c, "outbounds", "wg"), &wireguard_node("wg"));
+    assert_eq!(c.config["route"], json!(["MATCH,wg"]));
+    assert!(warned(&c, "unsupported type tailscale"));
+
+    let c = run(&xray_with(json!({
+        "tag": "wg", "protocol": "wireguard", "settings": {
+            "secretKey": WG_KEY, "address": ["10.0.0.2/32", "fd00::2/128"],
+            "reserved": [1, 2, 3], "mtu": 1408, "peers": [{
+                "endpoint": "192.0.2.7:51820", "publicKey": WG_PEER, "preSharedKey": WG_SHARED,
+                "keepAlive": 25, "allowedIPs": ["0.0.0.0/0", "::/0"] }]
+        }
+    })));
+    assert_eq!(node(&c, "outbounds", "wg"), &wireguard_node("wg"));
+
+    // With and without percent-encoded keys.
+    let encoded = WG_PEER.replace('/', "%2F").replace('+', "%2B");
+    for (scheme, peer) in [("wireguard", WG_PEER), ("wg", encoded.as_str())] {
+        let c = run(&format!(
+            "{scheme}://{WG_KEY}@192.0.2.7:51820?publickey={peer}&presharedkey={WG_SHARED}\
+             &address=10.0.0.2/32,fd00::2/128&reserved=1,2,3&mtu=1408&keepalive=25#wg"
+        ));
+        assert_eq!(node(&c, "outbounds", "wg"), &wireguard_node("wg"));
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+}
+
+#[test]
+fn wireguard_nodes_the_core_would_refuse_are_skipped() {
+    let base = json!({
+        "type": "wireguard", "server": "192.0.2.7", "port": 51820, "ip": "10.0.0.2",
+        "private-key": WG_KEY, "public-key": WG_PEER
+    });
+    let with = |name: &str, change: Value| {
+        let mut proxy = base.clone();
+        proxy["name"] = json!(name);
+        for (key, value) in change.as_object().unwrap() {
+            proxy[key] = value.clone();
+        }
+        proxy
+    };
+    let c = run(&json!({ "proxies": [
+        with("short-key", json!({ "public-key": "c2hvcnQ=" })),
+        with("no-key", json!({ "private-key": null })),
+        with("no-address", json!({ "ip": null })),
+        with("bad-shared", json!({ "pre-shared-key": "x" })),
+        with("bad-reserved", json!({ "reserved": [1, 2, 300] })),
+        with("two-peers", json!({ "peers": [{}, {}] })),
+        with("amnezia", json!({ "amnezia-wg-option": { "jc": 5 } })),
+        with("changed", json!({
+            "ip": ["10.0.0.2/32", "10.0.0.3/32"], "mtu": 1200, "udp": false,
+            "allowed-ips": ["10.0.0.0/8"], "remote-dns-resolve": true,
+            "dns": ["system", "10.0.0.1", "fd00::1", "tls://[fd00::1]", "https://dns.test/dns-query"]
+        })),
+    ]}).to_string());
+    assert_eq!(names(&c, "outbounds"), ["changed"]);
+    let node = node(&c, "outbounds", "changed");
+    assert_eq!(node["addresses"], json!(["10.0.0.2"]));
+    assert_eq!(node["mtu"], 1280);
+    assert_eq!(node["allow-udp"], false);
+    assert_eq!(
+        node["dns"],
+        json!(["10.0.0.1", "https://dns.test/dns-query"])
+    );
+    for text in [
+        "10.0.0.3",
+        "mtu 1200",
+        "allowed-ips",
+        "several peers",
+        "AmneziaWG",
+    ] {
+        assert!(warned(&c, text), "{text}: {:?}", c.warnings);
+    }
+    assert!(
+        !c.warnings
+            .iter()
+            .any(|w| w.contains(WG_KEY) || w.contains(WG_PEER))
+    );
+}

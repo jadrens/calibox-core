@@ -1,0 +1,34 @@
+name: Rust
+description: Installs the pinned toolchain and restores the build cache. Only main and dev save it.
+inputs:
+  components:
+    description: More components, such as rustfmt
+    default: ''
+  target:
+    description: Another target to build for
+    default: ''
+  key:
+    description: Name of a cache of its own
+    default: ''
+  workspaces:
+    description: Workspaces to cache
+    default: .
+  cache:
+    description: Whether to use the cache
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        rustup toolchain install "$RUST_VERSION" --profile minimal ${COMPONENTS:+--component "$COMPONENTS"} ${TARGET:+--target "$TARGET"}
+        rustup default "$RUST_VERSION"
+    - if: inputs.cache == 'true'
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        key: ${{ inputs.key }}
+        workspaces: ${{ inputs.workspaces }}
+        save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev' }}

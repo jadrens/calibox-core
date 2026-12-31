@@ -8,6 +8,7 @@ use crate::config::AdtpMode;
 use crate::error::{AdtpError, Result};
 use crate::mux::AdtpStream;
 
+use super::datagram::DatagramQueue;
 use super::types::{ConnCommand, ConnectionStats};
 
 /// Handle to an established ADTP v1 connection (client or server side).
@@ -16,6 +17,7 @@ pub struct AdtpConnection {
     pub(super) cid: u32,
     pub(super) mode: AdtpMode,
     pub(super) cmd_tx: mpsc::UnboundedSender<ConnCommand>,
+    pub(super) datagram_tx: Arc<DatagramQueue>,
     pub(super) accept_stream_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<AdtpStream>>>,
     pub(super) datagram_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<Bytes>>>,
     pub(super) dgram_mux: Arc<std::sync::OnceLock<Arc<crate::dgram_mux::ClientDgramMux>>>,
@@ -69,12 +71,14 @@ impl AdtpConnection {
     }
 
     pub fn send_datagram(&self, data: Bytes) -> Result<()> {
-        self.cmd_tx
-            .send(ConnCommand::SendDatagram(data))
-            .map_err(|_| AdtpError::Closed {
+        if self.cmd_tx.is_closed() {
+            return Err(AdtpError::Closed {
                 code: 0,
                 reason: "connection closed".into(),
-            })
+            });
+        }
+        self.datagram_tx.push(data);
+        Ok(())
     }
 
     pub async fn recv_datagram(&self) -> Result<Bytes> {

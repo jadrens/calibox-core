@@ -265,6 +265,11 @@ fn convert_outbound(
     let stream = object(outbound, "streamSettings").unwrap_or(&empty);
     let mut p = Object::new();
 
+    if protocol == "wireguard" {
+        wireguard(settings, &mut p)?;
+        common(outbound, stream, protocol, &mut p, display, b);
+        return Ok(p);
+    }
     let server = match protocol {
         "vless" => endpoint(settings, "vnext")?,
         "shadowsocks" | "socks" | "http" => endpoint(settings, "servers")?,
@@ -317,10 +322,44 @@ fn convert_outbound(
         }
         _ => hysteria(settings, stream, &mut p, display, b)?,
     }
+    common(outbound, stream, protocol, &mut p, display, b);
+    Ok(p)
+}
 
+fn wireguard(settings: &Object, p: &mut Object) -> Result<(), String> {
+    let [peer] = array(settings, "peers") else {
+        return Err("WireGuard needs exactly one peer".to_owned());
+    };
+    let peer = peer.as_object().ok_or("invalid WireGuard peer")?;
+    let (host, port) = text(peer, "endpoint")
+        .and_then(|endpoint| endpoint.rsplit_once(':'))
+        .ok_or("server address is missing")?;
+    p.insert("type".to_owned(), json!("wireguard"));
+    p.insert("server".to_owned(), json!(host.trim_matches(['[', ']'])));
+    p.insert("port".to_owned(), json!(port));
+    copy(settings, "secretKey", p, "private-key");
+    copy(settings, "address", p, "ip");
+    copy(settings, "reserved", p, "reserved");
+    copy(settings, "mtu", p, "mtu");
+    copy(peer, "publicKey", p, "public-key");
+    copy(peer, "preSharedKey", p, "pre-shared-key");
+    copy(peer, "keepAlive", p, "persistent-keepalive");
+    copy(peer, "allowedIPs", p, "allowed-ips");
+    Ok(())
+}
+
+/// How the connection to the server is made.
+fn common(
+    outbound: &Object,
+    stream: &Object,
+    protocol: &str,
+    p: &mut Object,
+    display: &str,
+    b: &Builder<'_>,
+) {
     if let Some(sockopt) = object(stream, "sockopt") {
-        copy(sockopt, "dialerProxy", &mut p, "dialer-proxy");
-        copy(sockopt, "interface", &mut p, "interface-name");
+        copy(sockopt, "dialerProxy", p, "dialer-proxy");
+        copy(sockopt, "interface", p, "interface-name");
         if matches!(protocol, "vless" | "shadowsocks")
             && sockopt.get("tcpFastOpen").is_some_and(is_set)
         {
@@ -340,7 +379,6 @@ fn convert_outbound(
     {
         p.insert("bind-address".to_owned(), json!(ip));
     }
-    Ok(p)
 }
 
 fn network_of(stream: &Object) -> String {
@@ -493,7 +531,7 @@ fn vless_stream(
 }
 
 /// Xray keeps the early data size in the path, as `?ed=2048`.
-fn split_early_data(path: &str) -> (String, Option<u64>) {
+pub(crate) fn split_early_data(path: &str) -> (String, Option<u64>) {
     let Some((base, query)) = path.split_once('?') else {
         return (path.to_owned(), None);
     };
@@ -516,7 +554,7 @@ fn split_early_data(path: &str) -> (String, Option<u64>) {
     (path, size.filter(|n| *n > 0).map(|n: u64| n.min(65536)))
 }
 
-fn xhttp_options(src: &Object, dst: &mut Object) {
+pub(crate) fn xhttp_options(src: &Object, dst: &mut Object) {
     for (key, value) in src.iter().filter(|(_, v)| is_set(v)) {
         let name = match key.as_str() {
             "extra" => continue,

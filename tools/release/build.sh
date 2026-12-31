@@ -24,7 +24,9 @@ version=$(cat VERSION)
 number=${version#*-}
 channel=${version%"$number"} channel=${channel%-}
 number=${number#v}
-grep -qxF "version = \"$number\"" Cargo.toml || { echo "VERSION $version does not match Cargo.toml" >&2; exit 1; }
+for file in Cargo.toml server-panel/Cargo.toml; do
+  grep -qxF "version = \"$number\"" "$file" || { echo "VERSION $version does not match $file" >&2; exit 1; }
+done
 output=${CARGO_TARGET_DIR:-target}
 mkdir -p dist
 
@@ -48,7 +50,7 @@ build() {
 pack() {
   mkdir "$stage/$name"
   install -m 755 "$1" "$stage/$name/calibox-core"
-  if [ "$system" = linux ]; then install -m 755 "$helper" "$stage/$name/"; fi
+  if [ "$system" = linux ]; then install -m 755 "$helper" "$panel" "$stage/$name/"; fi
   install -m 644 "${licenses[@]}" "${@:2}" "$stage/$name/"
   tar -C "$stage" --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
 }
@@ -66,12 +68,17 @@ case $system in
     # It loads a shared library, which a static program cannot do.
     cargo build --release --locked --target "$cpu-unknown-linux-gnu" -p calibox-cronet-helper
     helper=$output/$cpu-unknown-linux-gnu/release/calibox-cronet-helper
-    install -m 755 "$helper" "$stage/calibox-cronet-helper"
+    (cd server-panel/web && bun install --frozen-lockfile && bun run build)
+    CALIBOX_PANEL_UI=$PWD/server-panel/web/public cargo build --release --locked --target "$triple" \
+      --manifest-path server-panel/Cargo.toml --target-dir "$output"
+    panel=$output/$triple/release/calibox-panel
+    if readelf -lW "$panel" | grep -q INTERP; then echo "$panel is not static" >&2; exit 1; fi
+    install -m 755 "$helper" "$panel" "$stage/"
     for edition in "${editions[@]}"; do
       edition "$edition"
       build
       if readelf -lW "$binary" | grep -q INTERP; then echo "$binary is not static" >&2; exit 1; fi
-      pack "$binary" examples/linux.yaml tools/release/calibox-core.service
+      pack "$binary" examples/linux.yaml tools/release/calibox-core.service tools/release/calibox-panel.service
       install -m 755 "$binary" "$stage/calibox-core"
       config=tools/release/nfpm.yaml
       if [ "$edition" = noncommercial ]; then

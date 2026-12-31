@@ -27,6 +27,7 @@ const MAX_PAYLOAD_BYTES: usize = 1024;
 const MAX_FIELD_BYTES: usize = 256;
 const MEMORY_INTERVAL: Duration = Duration::from_secs(1);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
 const ALLOWED_FIELDS: &[&str] = &[
     "addr",
@@ -78,14 +79,27 @@ const SENSITIVE_KEYS: &[&str] = &[
     "apikey",
     "auth",
     "authorization",
+    "carry-password",
     "cookie",
+    "mldsa65-seed",
+    "obfs-password",
+    "obfs_password",
     "passwd",
     "password",
+    "preshared-key",
+    "preshared_key",
     "private-key",
     "private_key",
+    "psk",
+    "psks",
     "secret",
     "short-password",
+    "sudoku-credential",
+    "sudoku-key",
+    "sudoku_credential",
+    "sudoku_key",
     "token",
+    "via-password",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -724,7 +738,10 @@ fn handle_logs(
                 return resp;
             }
             let stop = expired(app.lifetime());
-            upgrade.on_upgrade(move |socket| async move {
+            upgrade
+                .max_message_size(WS_MAX_MESSAGE_BYTES)
+                .max_frame_size(WS_MAX_MESSAGE_BYTES)
+                .on_upgrade(move |socket| async move {
                 tokio::select! { _ = stop => (), _ = serve_logs_ws(socket, hub, min_level) => () }
             })
         }
@@ -754,9 +771,12 @@ fn handle_memory(
                 return resp;
             }
             let stop = expired(app.lifetime());
-            upgrade.on_upgrade(move |socket| async move {
-                tokio::select! { _ = stop => (), _ = serve_memory_ws(socket, interval) => () }
-            })
+            upgrade
+                .max_message_size(WS_MAX_MESSAGE_BYTES)
+                .max_frame_size(WS_MAX_MESSAGE_BYTES)
+                .on_upgrade(move |socket| async move {
+                    tokio::select! { _ = stop => (), _ = serve_memory_ws(socket, interval) => () }
+                })
         }
         Err(rejection) => {
             if let Err(resp) = app.authorize(headers, None) {

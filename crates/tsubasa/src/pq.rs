@@ -357,17 +357,12 @@ impl HybridInitiator {
     }
 
     /// Authenticates `reply` for a `PathJoin` handshake without allocating a session.
+    ///
+    /// The session number in it says nothing: upstream answers with that of a session which it
+    /// then throws away, not with the one that the path is of.
     pub fn finish_path(self, reply: &HybridReply) -> Result<()> {
-        let expect = self
-            .path_join
-            .ok_or_else(|| anyhow!("pq: not a path-join handshake"))?;
-        let (sid, _, _) = self.verify_reply(reply)?;
-        ensure!(
-            sid == expect.sid,
-            "pq: path-join reply sid mismatch ({sid} != {})",
-            expect.sid
-        );
-        Ok(())
+        ensure!(self.path_join.is_some(), "pq: not a path-join handshake");
+        self.verify_reply(reply).map(drop)
     }
 
     /// Authenticates `reply`, derives the hybrid keys, and returns an upgraded [`Session`] with
@@ -1023,6 +1018,28 @@ mod tests {
 
     fn test_psk(seed: u8) -> Psk {
         Psk::from_raw([seed; PSK_SIZE])
+    }
+
+    #[test]
+    fn a_path_opens_whatever_session_number_the_answer_has() {
+        let psk = test_psk(0x25);
+        let join = PathJoin { sid: 7, path: 1 };
+        let (client, init) = HybridInitiator::new_for_path(&psk, CAPABILITIES, 400, join).unwrap();
+        // As upstream answers: with the number of a session made for this and thrown away.
+        let eph_s = PublicKey::from(&StaticSecret::random_from_rng(OsRng)).to_bytes();
+        let reply = seal_hybrid_reply(
+            &psk,
+            &init.x25519,
+            eph_s,
+            vec![0; HYBRID_KEM_CIPHER_SIZE],
+            unix_now_secs(),
+            8,
+            &[VERSION],
+            CAPABILITIES,
+            HYBRID_REPLY_MIN,
+        )
+        .unwrap();
+        client.finish_path(&reply).unwrap();
     }
 
     #[test]

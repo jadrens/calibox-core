@@ -1,8 +1,11 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -30,7 +33,7 @@ use http::{Request, header};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -50,6 +53,223 @@ const BOOTSTRAP_TTL: Duration = Duration::from_secs(300);
 const MAX_DNS_MESSAGE: usize = 65535;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(30);
 const MAX_IDLE_CONNS_PER_ADDR: usize = 4;
+const UNAVAILABLE_THRESHOLD: u64 = 2;
+const UNAVAILABLE_COOLDOWN: Duration = Duration::from_secs(30);
+const PROBE_HEAD_START: Duration = Duration::from_millis(50);
+
+const FAILURES_MASK: u64 = 0xff;
+const RETRY_SHIFT: u32 = 8;
+
+#[derive(Debug)]
+struct Unavailable(anyhow::Error);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for Unavailable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+fn unavailable<E: Into<anyhow::Error>>(err: E) -> anyhow::Error {
+    let err = err.into();
+    if err.downcast_ref::<crate::Retired>().is_some() || err.downcast_ref::<Unavailable>().is_some()
+    {
+        return err;
+    }
+    Unavailable(err).into()
+}
+
+fn is_unavailable(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<crate::Retired>().is_none() && err.downcast_ref::<Unavailable>().is_some()
+}
+
+struct AtomicHealth {
+    base: tokio::time::Instant,
+    state: AtomicU64,
+}
+
+impl Default for AtomicHealth {
+    fn default() -> Self {
+        Self {
+            base: tokio::time::Instant::now(),
+            state: AtomicU64::new(0),
+        }
+    }
+}
+
+impl AtomicHealth {
+    fn is_clean(&self) -> bool {
+        self.state.load(Ordering::Relaxed) == 0
+    }
+
+    fn is_demoted(&self) -> bool {
+        (self.state.load(Ordering::Acquire) >> RETRY_SHIFT) != 0
+    }
+
+    fn offset_ms(&self, now: tokio::time::Instant) -> u64 {
+        now.duration_since(self.base).as_millis() as u64
+    }
+
+    fn record_alive(&self) {
+        if self.state.load(Ordering::Relaxed) != 0 {
+            self.state.store(0, Ordering::Release);
+        }
+    }
+
+    fn record_unavailable(&self, now: tokio::time::Instant) {
+        let retry_enc = self
+            .offset_ms(now)
+            .saturating_add(UNAVAILABLE_COOLDOWN.as_millis() as u64)
+            .saturating_add(1);
+        let mut cur = self.state.load(Ordering::Relaxed);
+        loop {
+            let failures = ((cur & FAILURES_MASK) + 1).min(FAILURES_MASK);
+            let next = if failures >= UNAVAILABLE_THRESHOLD {
+                failures | (retry_enc << RETRY_SHIFT)
+            } else {
+                failures
+            };
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn try_begin_probe(&self, now: tokio::time::Instant) -> bool {
+        let now_ms = self.offset_ms(now);
+        let next_retry_enc = now_ms
+            .saturating_add(UNAVAILABLE_COOLDOWN.as_millis() as u64)
+            .saturating_add(1);
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let retry_enc = cur >> RETRY_SHIFT;
+            if retry_enc == 0 || now_ms < retry_enc - 1 {
+                return false;
+            }
+            let next = (cur & FAILURES_MASK) | (next_retry_enc << RETRY_SHIFT);
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+fn is_alive_response(res: &Result<Message>) -> bool {
+    match res {
+        Ok(_) => true,
+        Err(err) => err.downcast_ref::<Rejected>().is_some(),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ServerHealth {
+    direct: Arc<AtomicHealth>,
+    has_node_failures: AtomicBool,
+    by_node: RwLock<HashMap<Arc<str>, Arc<AtomicHealth>>>,
+}
+
+impl ServerHealth {
+    fn is_clean(&self, node: Option<&Arc<str>>) -> bool {
+        match node {
+            None => self.direct.is_clean(),
+            Some(_) if !self.has_node_failures.load(Ordering::Relaxed) => true,
+            Some(name) => self
+                .by_node
+                .read()
+                .get(name.as_ref())
+                .is_none_or(|slot| slot.is_clean()),
+        }
+    }
+
+    fn is_demoted(&self, node: Option<&Arc<str>>) -> bool {
+        match node {
+            None => self.direct.is_demoted(),
+            Some(_) if !self.has_node_failures.load(Ordering::Acquire) => false,
+            Some(name) => self
+                .by_node
+                .read()
+                .get(name.as_ref())
+                .is_some_and(|slot| slot.is_demoted()),
+        }
+    }
+
+    fn slot_or_create(&self, node: Option<&Arc<str>>) -> Arc<AtomicHealth> {
+        let Some(name) = node else {
+            return Arc::clone(&self.direct);
+        };
+        if let Some(slot) = self.by_node.read().get(name.as_ref()) {
+            return Arc::clone(slot);
+        }
+        let mut map = self.by_node.write();
+        let slot = Arc::clone(map.entry(Arc::clone(name)).or_default());
+        self.has_node_failures.store(true, Ordering::Release);
+        slot
+    }
+
+    fn try_begin_probe(&self, node: Option<&Arc<str>>, now: tokio::time::Instant) -> bool {
+        match node {
+            None => self.direct.try_begin_probe(now),
+            Some(_) if !self.has_node_failures.load(Ordering::Acquire) => false,
+            Some(name) => self
+                .by_node
+                .read()
+                .get(name.as_ref())
+                .is_some_and(|slot| slot.try_begin_probe(now)),
+        }
+    }
+
+    fn record_alive(&self, node: Option<&Arc<str>>) {
+        match node {
+            None => self.direct.record_alive(),
+            Some(_) if !self.has_node_failures.load(Ordering::Relaxed) => {}
+            Some(name) => {
+                if let Some(slot) = self.by_node.read().get(name.as_ref()) {
+                    slot.record_alive();
+                }
+            }
+        }
+    }
+
+    fn forget(&self) {
+        self.direct.record_alive();
+        for slot in self.by_node.read().values() {
+            slot.record_alive();
+        }
+    }
+
+    fn observe(&self, node: Option<&Arc<str>>, res: &Result<Message>) {
+        if is_alive_response(res) {
+            self.record_alive(node);
+        } else if let Err(err) = res
+            && is_unavailable(err)
+        {
+            self.slot_or_create(node)
+                .record_unavailable(tokio::time::Instant::now());
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ServerHealthMap(HashMap<String, Arc<ServerHealth>>);
+
+impl ServerHealthMap {
+    fn get_or_insert(&mut self, key: String) -> Arc<ServerHealth> {
+        Arc::clone(self.0.entry(key).or_default())
+    }
+}
 
 struct PooledStream<S> {
     stream: S,
@@ -265,7 +485,7 @@ impl DoqPool {
                             return Ok((conn.clone(), true));
                         }
                         Some(Ok(_)) => continue,
-                        Some(Err(err)) => return Err(anyhow!("{err}")),
+                        Some(Err(err)) => return Err(unavailable(anyhow!("{err}"))),
                         None => continue,
                     },
                     Err(_) => continue,
@@ -409,8 +629,9 @@ impl Transport {
 
 #[derive(Clone)]
 struct Upstream {
-    label: String,
+    label: Arc<str>,
     transport: Transport,
+    health: Arc<ServerHealth>,
 }
 
 /// `dns-filter`. An answer is invalid if a rule matches any of its addresses.
@@ -539,23 +760,25 @@ pub(crate) struct UpstreamPool {
 }
 
 impl UpstreamPool {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn new(nameservers: &[String], default_nameservers: &[String]) -> Result<Self> {
-        Self::new_with_policy(
+        Self::new_with_health(
             nameservers,
             default_nameservers,
             None,
             QueryPolicy::default(),
             DnsLabConfig::default(),
+            &mut ServerHealthMap::default(),
         )
     }
 
-    pub(crate) fn new_with_policy(
+    pub(crate) fn new_with_health(
         nameservers: &[String],
         default_nameservers: &[String],
         interface: Option<&str>,
         policy: QueryPolicy,
         lab: DnsLabConfig,
+        health: &mut ServerHealthMap,
     ) -> Result<Self> {
         lab.validate()?;
         if let Some(iface) = interface {
@@ -564,8 +787,8 @@ impl UpstreamPool {
         let bind = calibox_transport::net::BindOptions::default().with_interface(interface);
         let mut bootstrap = Vec::with_capacity(default_nameservers.len());
         for (i, raw) in default_nameservers.iter().enumerate() {
-            let parsed =
-                parse_upstream(raw, true).with_context(|| format!("dns.base-ns[{i}] {raw:?}"))?;
+            let parsed = parse_upstream_with_health(raw, true, health)
+                .with_context(|| format!("dns.base-ns[{i}] {raw:?}"))?;
             if let Transport::Lab { ref overrides, .. } = parsed.transport {
                 lab.apply_lab_overrides(overrides)
                     .with_context(|| format!("dns.base-ns[{i}] {raw:?}"))?;
@@ -574,8 +797,8 @@ impl UpstreamPool {
         }
         let mut servers = Vec::with_capacity(nameservers.len());
         for (i, raw) in nameservers.iter().enumerate() {
-            let parsed =
-                parse_upstream(raw, false).with_context(|| format!("dns.ns[{i}] {raw:?}"))?;
+            let parsed = parse_upstream_with_health(raw, false, health)
+                .with_context(|| format!("dns.ns[{i}] {raw:?}"))?;
             if let Transport::Lab { ref overrides, .. } = parsed.transport {
                 lab.apply_lab_overrides(overrides)
                     .with_context(|| format!("dns.ns[{i}] {raw:?}"))?;
@@ -610,9 +833,11 @@ impl UpstreamPool {
 
     /// Servers that are only asked through an outbound, which looks up their hostnames itself.
     pub(crate) fn for_tunnel(servers: &[String], fallback: Duration) -> Result<Self> {
+        let mut health = ServerHealthMap::default();
         let mut parsed = Vec::with_capacity(servers.len());
         for (i, raw) in servers.iter().enumerate() {
-            let server = parse_upstream(raw, false).with_context(|| format!("dns[{i}] {raw:?}"))?;
+            let server = parse_upstream_with_health(raw, false, &mut health)
+                .with_context(|| format!("dns[{i}] {raw:?}"))?;
             ensure!(
                 !matches!(server.transport, Transport::System | Transport::Outbound(_)),
                 "dns[{i}]: {} cannot be reached through a tunnel",
@@ -659,6 +884,13 @@ impl UpstreamPool {
         self.servers
             .iter()
             .any(|u| matches!(u.transport, Transport::System))
+    }
+
+    /// Servers that did not answer on the old network may answer on the new one.
+    pub(crate) fn forget_health(&self) {
+        for u in self.servers.iter().chain(self.bootstrap.iter()) {
+            u.health.forget();
+        }
     }
 
     pub(crate) fn flush(&self) {
@@ -834,32 +1066,39 @@ impl UpstreamPool {
             bind: self.bind.clone(),
             node: node.cloned(),
         };
-        query_servers(servers, self.policy.fallback, |upstream, limit| {
-            let pool = self.clone();
-            let req = request.clone();
-            let usable = usable.clone();
-            let dial = dial.clone();
-            async move {
-                // Looking up the server itself does not count towards its time limit.
-                let addrs = pool
-                    .resolve_upstream(&upstream, ipv6, &usable, &dial)
+        let node_name = dial.node.as_ref().map(|n| n.name.clone());
+        query_servers(
+            servers,
+            self.policy.fallback,
+            node_name.as_ref(),
+            |upstream, limit| {
+                let pool = self.clone();
+                let req = request.clone();
+                let usable = usable.clone();
+                let dial = dial.clone();
+                async move {
+                    // Looking up the server itself does not count towards its time limit.
+                    let addrs = pool
+                        .resolve_upstream(&upstream, ipv6, &usable, &dial)
+                        .await
+                        .map_err(unavailable)?;
+                    let msg = exchange_with_addrs(
+                        &upstream,
+                        &addrs,
+                        &req,
+                        ipv6,
+                        &usable,
+                        &pool.system_cache,
+                        &dial,
+                        &pool.lab,
+                        limit,
+                    )
                     .await?;
-                let msg = exchange_with_addrs(
-                    &upstream,
-                    &addrs,
-                    &req,
-                    ipv6,
-                    &usable,
-                    &pool.system_cache,
-                    &dial,
-                    &pool.lab,
-                    limit,
-                )
-                .await?;
-                pool.policy.filter.check_message(&req, &msg)?;
-                Ok(msg)
-            }
-        })
+                    pool.policy.filter.check_message(&req, &msg)?;
+                    Ok(msg)
+                }
+            },
+        )
         .await
     }
 
@@ -1027,7 +1266,7 @@ async fn exchange_bootstrap_group<F>(
 where
     F: Fn(IpAddr) -> bool + Send + Sync + Clone + 'static,
 {
-    query_servers(group.to_vec(), policy.fallback, |upstream, limit| {
+    query_servers(group.to_vec(), policy.fallback, None, |upstream, limit| {
         let req = request.clone();
         let usable = usable.clone();
         let system_cache = Arc::clone(&system_cache);
@@ -1058,10 +1297,81 @@ where
     .await
 }
 
+struct ProbeOutcome {
+    label: Arc<str>,
+    result: Result<Message>,
+}
+
+async fn query_sequential<Q, Fut>(
+    servers: Vec<Upstream>,
+    limit: Duration,
+    node: Option<&Arc<str>>,
+    query: &Q,
+) -> Result<Message>
+where
+    Q: Fn(Upstream, Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<Message>>,
+{
+    let mut failures = Failures::default();
+    let last = servers.len().saturating_sub(1);
+    for (i, upstream) in servers.into_iter().enumerate() {
+        let label = Arc::clone(&upstream.label);
+        let health = Arc::clone(&upstream.health);
+        // There is nothing left to try after the last server, so it gets the full time.
+        let step_limit = if i == last { UPSTREAM_TIMEOUT } else { limit };
+        let res = query(upstream, step_limit).await;
+        health.observe(node, &res);
+        if let Some(msg) = failures.accept(&label, res) {
+            return Ok(msg);
+        }
+    }
+    failures.finish()
+}
+
+async fn await_with_probe<Fut>(
+    active_probe: &mut Option<tokio::sync::oneshot::Receiver<ProbeOutcome>>,
+    failures: &mut Failures,
+    label: Arc<str>,
+    health: Arc<ServerHealth>,
+    node: Option<&Arc<str>>,
+    fut: Fut,
+) -> Option<Message>
+where
+    Fut: std::future::Future<Output = Result<Message>>,
+{
+    let Some(mut rx) = active_probe.take() else {
+        let res = fut.await;
+        health.observe(node, &res);
+        return failures.accept(&label, res);
+    };
+    tokio::pin!(fut);
+    tokio::select! {
+        probe = &mut rx => {
+            if let Ok(ProbeOutcome { label: p_label, result: p_res }) = probe
+                && let Some(msg) = failures.accept(&p_label, p_res)
+            {
+                return Some(msg);
+            }
+            let res = fut.await;
+            health.observe(node, &res);
+            failures.accept(&label, res)
+        }
+        res = &mut fut => {
+            health.observe(node, &res);
+            if let Some(msg) = failures.accept(&label, res) {
+                return Some(msg);
+            }
+            *active_probe = Some(rx);
+            None
+        }
+    }
+}
+
 /// Calls `query` with each server and its time limit, all at once or in order.
 async fn query_servers<Q, Fut>(
     mut servers: Vec<Upstream>,
     fallback: Option<Duration>,
+    node: Option<&Arc<str>>,
     query: Q,
 ) -> Result<Message>
 where
@@ -1069,26 +1379,118 @@ where
     Fut: std::future::Future<Output = Result<Message>> + Send + 'static,
 {
     if servers.len() == 1 {
-        return query(servers.remove(0), UPSTREAM_TIMEOUT).await;
+        let upstream = servers.remove(0);
+        let health = Arc::clone(&upstream.health);
+        let res = query(upstream, UPSTREAM_TIMEOUT).await;
+        health.observe(node, &res);
+        return res;
     }
     let Some(limit) = fallback else {
         let mut set = JoinSet::new();
         for upstream in servers {
-            let label = upstream.label.clone();
+            let label = Arc::clone(&upstream.label);
             let answer = query(upstream, UPSTREAM_TIMEOUT);
             set.spawn(async move { (label, answer.await) });
         }
         return collect_first_ok(set).await;
     };
+    if servers.iter().all(|u| u.health.is_clean(node)) {
+        return query_sequential(servers, limit, node, &query).await;
+    }
+
+    let mut healthy_remaining = 0usize;
+    let mut queue = VecDeque::with_capacity(servers.len());
+    for u in servers {
+        let demoted = u.health.is_demoted(node);
+        if !demoted {
+            healthy_remaining += 1;
+        }
+        queue.push_back((u, demoted));
+    }
+    if healthy_remaining == 0 || healthy_remaining == queue.len() {
+        let plain = queue.into_iter().map(|(u, _)| u).collect();
+        return query_sequential(plain, limit, node, &query).await;
+    }
+
     let mut failures = Failures::default();
-    let last = servers.len().saturating_sub(1);
-    for (i, upstream) in servers.into_iter().enumerate() {
-        let label = upstream.label.clone();
-        // There is nothing left to try after the last server, so it gets the full time.
-        let limit = if i == last { UPSTREAM_TIMEOUT } else { limit };
-        if let Some(msg) = failures.accept(&label, query(upstream, limit).await) {
+    let mut deferred = VecDeque::new();
+    let mut probed_once = false;
+    let mut active_probe: Option<tokio::sync::oneshot::Receiver<ProbeOutcome>> = None;
+
+    while let Some((upstream, demoted)) = queue.pop_front() {
+        if demoted && healthy_remaining > 0 {
+            let can_probe = !probed_once
+                && upstream
+                    .health
+                    .try_begin_probe(node, tokio::time::Instant::now());
+            if !can_probe {
+                deferred.push_back(upstream);
+                continue;
+            }
+            probed_once = true;
+            let label = Arc::clone(&upstream.label);
+            let health = Arc::clone(&upstream.health);
+            let probe_node = node.cloned();
+            let fut = query(upstream, limit);
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let res = fut.await;
+                if is_alive_response(&res) {
+                    health.record_alive(probe_node.as_ref());
+                }
+                let _ = tx.send(ProbeOutcome { label, result: res });
+            });
+            let head_start = PROBE_HEAD_START.min(limit / 4);
+            match timeout(head_start, &mut rx).await {
+                Ok(Ok(ProbeOutcome { label, result })) => {
+                    if let Some(msg) = failures.accept(&label, result) {
+                        return Ok(msg);
+                    }
+                }
+                Ok(Err(_)) => {}
+                Err(_) => active_probe = Some(rx),
+            }
+            continue;
+        }
+        if !demoted {
+            healthy_remaining -= 1;
+        }
+        let step_limit = if queue.is_empty() && deferred.is_empty() {
+            UPSTREAM_TIMEOUT
+        } else {
+            limit
+        };
+        let label = Arc::clone(&upstream.label);
+        let health = Arc::clone(&upstream.health);
+        let fut = query(upstream, step_limit);
+        if let Some(msg) =
+            await_with_probe(&mut active_probe, &mut failures, label, health, node, fut).await
+        {
             return Ok(msg);
         }
+    }
+
+    while let Some(upstream) = deferred.pop_front() {
+        let step_limit = if deferred.is_empty() {
+            UPSTREAM_TIMEOUT
+        } else {
+            limit
+        };
+        let label = Arc::clone(&upstream.label);
+        let health = Arc::clone(&upstream.health);
+        let fut = query(upstream, step_limit);
+        if let Some(msg) =
+            await_with_probe(&mut active_probe, &mut failures, label, health, node, fut).await
+        {
+            return Ok(msg);
+        }
+    }
+
+    if let Some(rx) = active_probe
+        && let Ok(ProbeOutcome { label, result }) = rx.await
+        && let Some(msg) = failures.accept(&label, result)
+    {
+        return Ok(msg);
     }
     failures.finish()
 }
@@ -1162,12 +1564,14 @@ impl Failures {
     }
 }
 
-async fn collect_first_ok(mut set: JoinSet<(String, Result<Message>)>) -> Result<Message> {
+async fn collect_first_ok<L: AsRef<str> + Send + 'static>(
+    mut set: JoinSet<(L, Result<Message>)>,
+) -> Result<Message> {
     let mut failures = Failures::default();
     while let Some(joined) = set.join_next().await {
         match joined {
             Ok((label, result)) => {
-                if let Some(msg) = failures.accept(&label, result) {
+                if let Some(msg) = failures.accept(label.as_ref(), result) {
                     set.abort_all();
                     return Ok(msg);
                 }
@@ -1266,6 +1670,7 @@ where
     // Boxed because the callers nest many futures, more than rustc accepts in one type.
     timeout(limit, Box::pin(fut))
         .await
+        .map_err(unavailable)
         .with_context(|| format!("DNS upstream {} timed out", upstream.label))?
 }
 
@@ -1338,12 +1743,22 @@ pub(crate) fn base_nameservers(base_ns: &[String], ns: &[String]) -> Vec<String>
 }
 
 fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
+    let mut health = ServerHealthMap::default();
+    parse_upstream_with_health(raw, require_ip, &mut health)
+}
+
+fn parse_upstream_with_health(
+    raw: &str,
+    require_ip: bool,
+    health: &mut ServerHealthMap,
+) -> Result<Upstream> {
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "DNS server must not be empty");
     if is_system(trimmed) {
         return Ok(Upstream {
             label: "system".into(),
             transport: Transport::System,
+            health: health.get_or_insert("system".to_owned()),
         });
     }
     if let Some(name) = outbound_server(trimmed) {
@@ -1352,9 +1767,11 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
             "ts:// needs the name of a Tailscale outbound"
         );
         ensure!(!require_ip, "ts:// is only possible in dns.ns");
+        let key = format!("ts://{name}");
         return Ok(Upstream {
-            label: trimmed.to_owned(),
+            label: trimmed.into(),
             transport: Transport::Outbound(name.to_owned()),
+            health: health.get_or_insert(key),
         });
     }
     if !trimmed.contains("://") {
@@ -1375,12 +1792,15 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
                 "invalid DNS server {trimmed:?}: expected scheme (udp://, tcp://, tls://, https://, http://, quic://, lab://, ts://), 'local', 'system', or IP[:port]"
             );
         };
+        let label = format!("udp://{}:{port}", format_ip(ip));
+        let server_health = health.get_or_insert(label.clone());
         return Ok(Upstream {
-            label: format!("udp://{}:{port}", format_ip(ip)),
+            label: label.into(),
             transport: Transport::Udp {
                 host: HostTarget::Ip(ip),
                 port,
             },
+            health: server_health,
         });
     }
 
@@ -1492,13 +1912,17 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
     }
 
     let label = format!("{scheme}://{}:{port}", format_host_display(&host));
+    let mut health_key = label.clone();
     let transport = match scheme.as_str() {
         "udp" => Transport::Udp { host, port },
-        "lab" => Transport::Lab {
-            host,
-            port,
-            overrides: lab_overrides,
-        },
+        "lab" => {
+            health_key = format!("{label}?{lab_overrides:?}");
+            Transport::Lab {
+                host,
+                port,
+                overrides: lab_overrides,
+            }
+        }
         "tcp" => Transport::Tcp {
             host,
             port,
@@ -1507,6 +1931,7 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
         "tls" => {
             let server_name = sni.unwrap_or(host_str);
             validate_server_name(&server_name)?;
+            health_key = format!("{label}?sni={server_name}&skip={skip_cert_verify}&ca={ca:?}");
             let tls = build_tls_config(ca.as_deref(), skip_cert_verify, vec![b"dot".to_vec()])?;
             Transport::Dot {
                 host,
@@ -1539,6 +1964,9 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
             } else {
                 format!("{authority_host}:{port}")
             };
+            health_key = format!(
+                "{label}{path_and_query}?auth={authority}&skip={skip_cert_verify}&ca={ca:?}"
+            );
             let tls = if scheme == "https" {
                 let server_name = sni.unwrap_or(host_str);
                 validate_server_name(&server_name)?;
@@ -1560,6 +1988,7 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
         "quic" => {
             let server_name = sni.unwrap_or(host_str);
             validate_server_name(&server_name)?;
+            health_key = format!("{label}?sni={server_name}&skip={skip_cert_verify}&ca={ca:?}");
             let tls = build_tls_config(ca.as_deref(), skip_cert_verify, vec![b"doq".to_vec()])?;
             let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
                 .map_err(|e| anyhow!("invalid DoQ TLS config: {e}"))?;
@@ -1575,7 +2004,11 @@ fn parse_upstream(raw: &str, require_ip: bool) -> Result<Upstream> {
         _ => unreachable!(),
     };
 
-    Ok(Upstream { label, transport })
+    Ok(Upstream {
+        label: label.into(),
+        transport,
+        health: health.get_or_insert(health_key),
+    })
 }
 
 fn format_ip(ip: IpAddr) -> String {
@@ -1758,10 +2191,13 @@ where
         match timeout(attempt_timeout, f(addr)).await {
             Ok(Ok(msg)) => return Ok(msg),
             Ok(Err(err)) => last_err = Some(err),
-            Err(_) => last_err = Some(anyhow!("DNS server {addr} timed out")),
+            Err(elapsed) => {
+                last_err =
+                    Some(unavailable(elapsed).context(format!("DNS server {addr} timed out")))
+            }
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("no DNS server address available")))
+    Err(last_err.unwrap_or_else(|| unavailable(anyhow!("no DNS server address available"))))
 }
 
 fn system_supports(query: &Query, ipv6: bool) -> bool {
@@ -1799,6 +2235,7 @@ where
         .lookup_or_resolve(host, || async {
             let addrs = timeout(UPSTREAM_TIMEOUT, tokio::net::lookup_host((host, 0)))
                 .await
+                .map_err(unavailable)
                 .context("system DNS lookup timed out")??;
             let mut raw_count = 0usize;
             let mut seen = HashSet::new();
@@ -1833,6 +2270,7 @@ where
                 response.add_answer(Record::from_rdata(query.name().clone(), 0, data));
             }
         }
+        Err(err) if is_unavailable(&err) => return Err(err),
         Err(_) => {
             response.set_response_code(ResponseCode::ServFail);
         }
@@ -1848,10 +2286,11 @@ async fn exchange_udp(addr: &Peer, wire: &[u8], expected_id: u16, dial: &Dial) -
             tracing::debug!(%addr, %error, "DNS over UDP is unavailable; using TCP");
             return exchange_tcp(addr, wire, expected_id, None, dial).await;
         }
-        Err(error) => return Err(error),
+        Err(error) => return Err(unavailable(error)),
     };
-    socket.send(wire.to_vec()).await?;
-    let resp = match crate::decode_dns_message(&socket.recv().await?) {
+    socket.send(wire.to_vec()).await.map_err(unavailable)?;
+    let raw = socket.recv().await.map_err(unavailable)?;
+    let resp = match crate::decode_dns_message(&raw) {
         Ok(resp) => resp,
         Err(udp_err) => {
             tracing::debug!(
@@ -1907,7 +2346,7 @@ async fn exchange_tcp(
         pool.put(key, stream);
         return Ok(resp);
     }
-    let mut stream = dial.tcp(addr).await?;
+    let mut stream = dial.tcp(addr).await.map_err(unavailable)?;
     let resp = exchange_framed(&mut stream, wire, expected_id, "DNS TCP").await?;
     if let Some(pool) = pool {
         pool.put(key, stream);
@@ -1931,11 +2370,12 @@ async fn exchange_dot(
         pool.put(key, tls);
         return Ok(resp);
     }
-    let tcp = dial.tcp(addr).await?;
+    let tcp = dial.tcp(addr).await.map_err(unavailable)?;
     let server_name = validate_server_name(sni)?;
     let mut tls = TlsConnector::from(tls_config)
         .connect(server_name, tcp)
-        .await?;
+        .await
+        .map_err(unavailable)?;
     let resp = exchange_framed(&mut tls, wire, expected_id, "DoT").await?;
     pool.put(key, tls);
     Ok(resp)
@@ -1966,7 +2406,7 @@ async fn exchange_doh(
         resp.set_id(orig_id);
         return Ok(resp);
     }
-    let mut conn = dial_doh(addr, tls, dial).await?;
+    let mut conn = dial_doh(addr, tls, dial).await.map_err(unavailable)?;
     let body =
         send_doh_on_sender(&mut conn.sender, authority, path_and_query, zero_id_wire).await?;
     pool.put(key, conn);
@@ -2025,19 +2465,19 @@ async fn send_doh_on_sender(
     path_and_query: &str,
     wire: &[u8],
 ) -> Result<Vec<u8>> {
-    sender.ready().await?;
+    sender.ready().await.map_err(unavailable)?;
     let req = Request::post(path_and_query)
         .header(header::HOST, authority)
         .header(header::CONTENT_TYPE, "application/dns-message")
         .header(header::ACCEPT, "application/dns-message")
         .body(Full::new(Bytes::copy_from_slice(wire)))?;
-    let res = sender.send_request(req).await?;
+    let res = sender.send_request(req).await.map_err(unavailable)?;
     let status = res.status();
     ensure!(status.is_success(), "DoH server returned HTTP {status}");
     let mut body = res.into_body();
     let mut out = Vec::new();
     while let Some(frame) = body.frame().await {
-        let frame = frame?;
+        let frame = frame.map_err(unavailable)?;
         if let Ok(data) = frame.into_data() {
             ensure!(
                 out.len().saturating_add(data.len()) <= MAX_DNS_MESSAGE,
@@ -2059,12 +2499,18 @@ async fn exchange_doq(
     pool: &DoqPool,
     dial: &Dial,
 ) -> Result<Message> {
-    let (conn, reused) = pool.get_or_connect(addr, sni, &quic_config, dial).await?;
+    let (conn, reused) = pool
+        .get_or_connect(addr, sni, &quic_config, dial)
+        .await
+        .map_err(unavailable)?;
     match doq_query(&conn, zero_id_wire, orig_id).await {
         Ok(resp) => Ok(resp),
         Err(_) if reused => {
             pool.evict_if_same(&dial.key(addr), conn.stable_id());
-            let (fresh, _) = pool.get_or_connect(addr, sni, &quic_config, dial).await?;
+            let (fresh, _) = pool
+                .get_or_connect(addr, sni, &quic_config, dial)
+                .await
+                .map_err(unavailable)?;
             match doq_query(&fresh, zero_id_wire, orig_id).await {
                 Ok(resp) => Ok(resp),
                 Err(err) => {
@@ -2081,17 +2527,21 @@ async fn exchange_doq(
 }
 
 async fn doq_query(conn: &quinn::Connection, zero_id_wire: &[u8], orig_id: u16) -> Result<Message> {
-    let (mut send, mut recv) = conn.open_bi().await?;
+    let (mut send, mut recv) = conn.open_bi().await.map_err(unavailable)?;
     let len = u16::try_from(zero_id_wire.len()).context("DNS message too large for DoQ")?;
-    send.write_all(&len.to_be_bytes()).await?;
-    send.write_all(zero_id_wire).await?;
-    send.finish()?;
+    send.write_all(&len.to_be_bytes())
+        .await
+        .map_err(unavailable)?;
+    send.write_all(zero_id_wire).await.map_err(unavailable)?;
+    send.finish().map_err(unavailable)?;
     let mut len_buf = [0u8; 2];
-    recv.read_exact(&mut len_buf).await?;
+    recv.read_exact(&mut len_buf).await.map_err(unavailable)?;
     let resp_len = u16::from_be_bytes(len_buf) as usize;
     ensure!(resp_len > 0, "empty DoQ response");
     let mut resp_bytes = vec![0u8; resp_len];
-    recv.read_exact(&mut resp_bytes).await?;
+    recv.read_exact(&mut resp_bytes)
+        .await
+        .map_err(unavailable)?;
     let mut resp = crate::decode_dns_message(&resp_bytes)?;
     ensure!(
         resp.message_type() == MessageType::Response,
@@ -2103,17 +2553,20 @@ async fn doq_query(conn: &quinn::Connection, zero_id_wire: &[u8], orig_id: u16) 
 
 async fn write_framed<S: AsyncWrite + Unpin>(stream: &mut S, payload: &[u8]) -> Result<()> {
     let len = u16::try_from(payload.len()).context("DNS message too large for framed transport")?;
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(payload).await?;
-    stream.flush().await?;
+    stream
+        .write_all(&len.to_be_bytes())
+        .await
+        .map_err(unavailable)?;
+    stream.write_all(payload).await.map_err(unavailable)?;
+    stream.flush().await.map_err(unavailable)?;
     Ok(())
 }
 
 async fn read_framed<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>> {
-    let len = stream.read_u16().await? as usize;
+    let len = stream.read_u16().await.map_err(unavailable)? as usize;
     ensure!(len > 0, "empty framed DNS response");
     let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).await?;
+    stream.read_exact(&mut buf).await.map_err(unavailable)?;
     Ok(buf)
 }
 

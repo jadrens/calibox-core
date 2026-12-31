@@ -222,11 +222,11 @@ Overrides `SO_SNDBUF` of TCP sockets, in KiB. Accepts `0` or `4–16384`. `0` le
 
 **`udp-recv-buffer-kb`**: `integer`
 
-Overrides `SO_RCVBUF` of UDP sockets, in KiB. Accepts `0` or `16–32768`. `0` uses the kernel default. Default value is `profile`.
+Overrides `SO_RCVBUF` of UDP sockets, in KiB. Accepts `0` or `16–32768`. `0` uses the kernel default. Default value is `profile`. Unless you set it, a socket that carries a whole tunnel, such as that of Hysteria2, TUIC, Tsubasa or ADTP, gets at least the size its protocol asks for, usually 7 MiB.
 
 **`udp-send-buffer-kb`**: `integer`
 
-Overrides `SO_SNDBUF` of UDP sockets, in KiB. Accepts `0` or `16–32768`. `0` uses the kernel default. Default value is `profile`.
+Overrides `SO_SNDBUF` of UDP sockets, in KiB. Accepts `0` or `16–32768`. `0` uses the kernel default. Default value is `profile`. Unless you set it, a socket that carries a whole tunnel, such as that of Hysteria2, TUIC, Tsubasa or ADTP, gets at least the size its protocol asks for, usually 7 MiB.
 
 ### UDP Sessions & FullCone NAT
 

@@ -247,7 +247,71 @@ impl ConnDriver {
 
     pub(super) fn datagrams_waiting(&self) -> bool {
         !self.datagram_queue.is_empty()
-            && !self.held_back(self.datagram_queue.iter().map(|d| d.len()))
+            && (self.path.hold == 0 || self.datagram_queue.queued_bytes() >= self.path.hold)
+    }
+
+    fn take_datagram_frames(
+        &mut self,
+        now: Instant,
+        budget: usize,
+        piece: &[u8],
+        frames: &mut Vec<Frame>,
+    ) -> usize {
+        let piece_len = if piece.is_empty() {
+            0
+        } else {
+            piece.len() + STRIPE_OVERHEAD
+        };
+        let used = self.tx_plain_buf.len() + piece_len;
+        if used >= budget {
+            return 0;
+        }
+        let max_unprotected = self.max_frame_budget();
+        let packet_empty = frames.is_empty() && piece.is_empty();
+        self.tx_popped_dgrams.clear();
+        self.datagram_queue.pop_for_packet(
+            now,
+            used,
+            budget,
+            max_unprotected,
+            packet_empty,
+            &mut self.tx_popped_dgrams,
+        );
+        let before = self.tx_plain_buf.len();
+        for item in self.tx_popped_dgrams.drain(..) {
+            let df = Frame::Datagram { data: item.data };
+            df.encode(&mut self.tx_plain_buf);
+            frames.push(df);
+            self.tx_dgram_times.push(item.queued_at);
+        }
+        self.tx_plain_buf.len() - before
+    }
+
+    fn take_stream_frame(
+        &mut self,
+        limit: usize,
+        striping: bool,
+        piece: &mut Vec<u8>,
+        frames: &mut Vec<Frame>,
+    ) -> usize {
+        let used = self.tx_plain_buf.len() + piece.len();
+        if used + 24 >= limit {
+            return 0;
+        }
+        let Some(sf) = self
+            .mux
+            .pop_next_stream_frame(limit - used - 16, self.path.hold)
+        else {
+            return 0;
+        };
+        let before = self.tx_plain_buf.len() + piece.len();
+        if striping {
+            sf.encode(piece);
+        } else {
+            sf.encode(&mut self.tx_plain_buf);
+            frames.push(sf);
+        }
+        (self.tx_plain_buf.len() + piece.len()) - before
     }
 
     /// Stage flow-control updates, due ACKs / `FEC_FEEDBACK`, and expired FEC tail repairs
@@ -354,8 +418,7 @@ impl ConnDriver {
         });
     }
 
-    /// Select frames in strict priority order (control -> retransmit -> datagram -> stream),
-    /// apply FEC protection metadata, and seal the next outbound packet into `self.tx_wire_buf`.
+    /// Select frames in priority order, apply FEC metadata, and seal the next packet into `self.tx_wire_buf`.
     pub(super) fn plan_next_tx_packet(
         &mut self,
         burst_sent: usize,
@@ -365,6 +428,7 @@ impl ConnDriver {
     ) -> Option<PlannedTxPacket> {
         let mut frames = Vec::new();
         self.tx_plain_buf.clear();
+        self.tx_dgram_times.clear();
         let mut ack_eliciting = false;
         let mut has_data_frame = false;
         let mut has_new_data = false;
@@ -407,7 +471,9 @@ impl ConnDriver {
         };
         let mut piece: Vec<u8> = Vec::new();
         let limit = if striping {
-            budget.min(self.max_frame_budget() - STRIPE_OVERHEAD)
+            budget
+                .min(self.max_frame_budget())
+                .saturating_sub(STRIPE_OVERHEAD)
         } else {
             budget
         };
@@ -461,52 +527,45 @@ impl ConnDriver {
                 }
             }
 
-            // 3) New datagram and stream frames, gated strictly by cwnd.
+            // 3) Datagrams go ahead of streams; streams get ~1/8 floor when both wait.
             if can_send_data {
                 let datagrams = self.datagrams_waiting();
-                let max_unprotected = self.max_frame_budget();
-                while datagrams && let Some(dg) = self.datagram_queue.front() {
-                    let need = 1 + crate::wire::varint_len(dg.len() as u64) + dg.len();
-                    if need > max_unprotected {
-                        self.datagram_queue.pop_front();
-                        continue;
-                    }
-                    let piece_len = if piece.is_empty() {
-                        0
-                    } else {
-                        piece.len() + STRIPE_OVERHEAD
-                    };
-                    if self.tx_plain_buf.len() + piece_len + need > budget
-                        && !(frames.is_empty() && piece.is_empty())
-                    {
-                        break;
-                    }
-                    let dg = self.datagram_queue.pop_front().unwrap();
-                    ack_eliciting = true;
-                    has_data_frame = true;
-                    has_new_data = true;
-                    has_datagram = true;
-                    let df = Frame::Datagram { data: dg };
-                    df.encode(&mut self.tx_plain_buf);
-                    frames.push(df);
+                let streams =
+                    !stripes_full && (!datagrams || self.mux.has_sendable_data(self.path.hold));
+                let both = datagrams && streams;
+                if !both {
+                    self.stream_tx_credit = 0;
                 }
-
-                let used = self.tx_plain_buf.len() + piece.len();
-                if used + 24 < limit
-                    && !stripes_full
-                    && let Some(sf) = self
-                        .mux
-                        .pop_next_stream_frame(limit - used - 16, self.path.hold)
-                {
+                let threshold = limit.saturating_mul(7);
+                let prefer_stream = both && self.stream_tx_credit >= threshold;
+                let (db, sb) = if prefer_stream {
+                    let sb = self.take_stream_frame(limit, striping, &mut piece, &mut frames);
+                    let db = self.take_datagram_frames(pacer_now, budget, &piece, &mut frames);
+                    (db, sb)
+                } else {
+                    let db = if datagrams {
+                        self.take_datagram_frames(pacer_now, budget, &piece, &mut frames)
+                    } else {
+                        0
+                    };
+                    let sb = if streams {
+                        self.take_stream_frame(limit, striping, &mut piece, &mut frames)
+                    } else {
+                        0
+                    };
+                    (db, sb)
+                };
+                if db > 0 || sb > 0 {
                     ack_eliciting = true;
                     has_data_frame = true;
                     has_new_data = true;
-                    if striping {
-                        sf.encode(&mut piece);
-                    } else {
-                        sf.encode(&mut self.tx_plain_buf);
-                        frames.push(sf);
-                    }
+                    has_datagram = db > 0;
+                }
+                if both {
+                    let cap = threshold.saturating_mul(2);
+                    self.stream_tx_credit = (self.stream_tx_credit + db)
+                        .min(cap)
+                        .saturating_sub(sb.saturating_mul(7));
                 }
             }
         } else if allow_retx

@@ -31,3 +31,136 @@ pub use protocol::{
     ERROR_BAD_COMMAND, ERROR_PROTOCOL, VERSION,
 };
 pub use server::{prepare, prepare_with_interface, serve};
+
+#[doc(hidden)]
+pub mod fuzz {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    use crate::protocol::{
+        AUTHENTICATE_LEN, Address, Defragmenter, MAX_UDP_PAYLOAD, PACKET_HEADER_LEN, PacketFrame,
+        encode_authenticate, encode_connect, parse_authenticate_body,
+    };
+    use crate::uot::try_parse_frame;
+
+    fn poll_once<F: Future>(fut: F) -> Option<F::Output> {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let fut = std::pin::pin!(fut);
+        match fut.poll(&mut cx) {
+            Poll::Ready(v) => Some(v),
+            Poll::Pending => None,
+        }
+    }
+
+    pub fn fuzz_wire(data: &[u8]) {
+        let mut async_addr_slice = data;
+        let async_addr = poll_once(Address::read_async(&mut async_addr_slice))
+            .expect("in-memory Address::read_async must resolve immediately");
+        match Address::decode_slice(data) {
+            Ok((addr, consumed)) => {
+                assert!(consumed <= data.len());
+                assert_eq!(consumed, addr.encoded_len());
+                let async_decoded =
+                    async_addr.expect("Address::read_async must agree with decode_slice");
+                assert_eq!(async_decoded, addr);
+                assert_eq!(data.len() - async_addr_slice.len(), consumed);
+
+                let mut re = Vec::with_capacity(consumed);
+                addr.encode(&mut re)
+                    .expect("decoded Address must re-encode");
+                assert_eq!(re.len(), consumed);
+                assert_eq!(&re[..], &data[..consumed]);
+
+                let (redecoded, re_consumed) =
+                    Address::decode_slice(&re).expect("re-encoded Address must decode");
+                assert_eq!(redecoded, addr);
+                assert_eq!(re_consumed, consumed);
+
+                if !matches!(addr, Address::None) {
+                    let conn =
+                        encode_connect(&addr).expect("non-empty address must encode_connect");
+                    assert_eq!(conn.len(), 2 + consumed);
+                    let (conn_addr, conn_used) = Address::decode_slice(&conn[2..]).unwrap();
+                    assert_eq!(conn_addr, addr);
+                    assert_eq!(conn_used, consumed);
+                }
+            }
+            Err(_) => {
+                assert!(async_addr.is_err());
+            }
+        }
+
+        if let Ok(frame) = PacketFrame::decode_datagram(data) {
+            let consumed = PACKET_HEADER_LEN + frame.address.encoded_len() + frame.payload.len();
+            assert!(consumed <= data.len());
+            assert!(frame.payload.len() < data.len());
+
+            let re = frame.encode().expect("decoded PacketFrame must re-encode");
+            assert_eq!(re.len(), consumed);
+            assert_eq!(&re[..], &data[..consumed]);
+            assert_eq!(PacketFrame::decode_datagram(&re).unwrap(), frame);
+            assert_eq!(PacketFrame::decode_body(&re[2..]).unwrap(), frame);
+        }
+
+        let mut async_body_slice = data;
+        let async_body = poll_once(PacketFrame::read_body_async(&mut async_body_slice))
+            .expect("in-memory PacketFrame::read_body_async must resolve immediately");
+        match PacketFrame::decode_body(data) {
+            Ok(frame) => {
+                let consumed = 8 + frame.address.encoded_len() + frame.payload.len();
+                assert!(consumed <= data.len());
+                let async_frame =
+                    async_body.expect("PacketFrame::read_body_async must agree with decode_body");
+                assert_eq!(async_frame, frame);
+                assert_eq!(data.len() - async_body_slice.len(), consumed);
+
+                let re = frame.encode().expect("decoded body must re-encode");
+                assert_eq!(re.len(), 2 + consumed);
+                assert_eq!(&re[2..], &data[..consumed]);
+                assert_eq!(PacketFrame::decode_body(&re[2..]).unwrap(), frame);
+            }
+            Err(_) => {
+                assert!(async_body.is_err());
+            }
+        }
+
+        let mut defrag = Defragmenter::new(16, Duration::from_secs(5));
+        let mut cursor = data;
+        for _ in 0..32 {
+            let Ok(frame) = PacketFrame::decode_body(cursor) else {
+                break;
+            };
+            let consumed = 8 + frame.address.encoded_len() + frame.payload.len();
+            if let Ok(Some(pkt)) = defrag.push(frame) {
+                assert!(pkt.payload.len() <= MAX_UDP_PAYLOAD);
+                assert!(!matches!(pkt.address, Address::None));
+            }
+            assert!(defrag.pending_len() <= 16);
+            cursor = &cursor[consumed..];
+        }
+
+        if let Some(body) = data.first_chunk::<48>() {
+            let (uuid, token) = parse_authenticate_body(body);
+            let encoded = encode_authenticate(&uuid, &token);
+            assert_eq!(encoded.len(), AUTHENTICATE_LEN);
+            let reparsed_body: &[u8; 48] = encoded[2..].try_into().unwrap();
+            assert_eq!(parse_authenticate_body(reparsed_body), (uuid, token));
+        }
+
+        for with_addr in [false, true] {
+            let mut uot_cursor = data;
+            for _ in 0..32 {
+                match try_parse_frame(uot_cursor, with_addr) {
+                    Ok(Some((consumed, _addr, payload))) => {
+                        assert!(consumed > 0 && consumed <= uot_cursor.len());
+                        assert!(payload.len() < consumed);
+                        uot_cursor = &uot_cursor[consumed..];
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+}

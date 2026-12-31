@@ -60,6 +60,8 @@ sudo journalctl -u calibox-core -f                      # shows the log
 
 After a change, reload with `sudo systemctl reload calibox-core`. If the new config has an error, the old one stays in use.
 
+The [server panel](/docs/other/server-panel/) does all of this in the browser.
+
 Start the client and test it on the command line first:
 
 ```sh

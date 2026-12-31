@@ -3,13 +3,12 @@
 
 use std::ops::Range;
 
-use aes::Aes128;
-use aes::cipher::{BlockEncrypt, KeyInit};
-use aes_gcm::{Aes128Gcm, aead::AeadInPlace};
+use aws_lc_rs::aead::{AES_128_GCM, LessSafeKey};
 use hkdf::Hkdf;
 use rand::Rng;
 use sha2::Sha256;
 
+use crate::crypto::{AesBlock, aead_key, open_detached, seal_detached};
 use crate::wire::{decode_varint, encode_varint};
 
 const VERSION: [u8; 4] = [0, 0, 0, 1];
@@ -27,9 +26,9 @@ const RETRY: u8 = 3;
 
 /// One direction of Initial packet protection.
 pub(super) struct InitialKeys {
-    aead: Aes128Gcm,
+    aead: LessSafeKey,
     iv: [u8; 12],
-    hp: Aes128,
+    hp: AesBlock,
 }
 
 impl InitialKeys {
@@ -47,9 +46,9 @@ impl InitialKeys {
         let secret: [u8; 32] = expand(&initial, side);
         let secret = Hkdf::<Sha256>::from_prk(&secret).expect("32-byte secret");
         Self {
-            aead: Aes128Gcm::new(&expand::<16>(&secret, b"quic key").into()),
+            aead: aead_key(&AES_128_GCM, &expand::<16>(&secret, b"quic key")),
             iv: expand(&secret, b"quic iv"),
-            hp: Aes128::new(&expand::<16>(&secret, b"quic hp").into()),
+            hp: AesBlock::new(&expand::<16>(&secret, b"quic hp")),
         }
     }
 
@@ -78,14 +77,12 @@ impl InitialKeys {
             *n ^= p;
         }
         let (head, payload) = out.split_at_mut(body);
-        let tag = self
-            .aead
-            .encrypt_in_place_detached(&nonce.into(), &head[start..], payload)
+        let tag = seal_detached(&self.aead, nonce, &head[start..], payload)
             .expect("an Initial is far below the AES-GCM limit");
         out.extend_from_slice(&tag);
 
-        let mut mask = aes::Block::clone_from_slice(&out[pn_at + 4..pn_at + 4 + 16]);
-        self.hp.encrypt_block(&mut mask);
+        let sample = *out[pn_at + 4..].first_chunk().expect("the tag at least");
+        let mask = self.hp.encrypt(sample);
         out[start] ^= mask[0] & 0x0f;
         for i in 0..pn_len {
             out[pn_at + i] ^= mask[1 + i];
@@ -95,9 +92,8 @@ impl InitialKeys {
     /// Remove the protection of an Initial whose packet number and payload are at `body`. Returns
     /// the packet number and the frames.
     pub(super) fn open(&self, packet: &[u8], body: Range<usize>) -> Option<(u32, Vec<u8>)> {
-        let sample = packet.get(body.start + 4..body.start + 20)?;
-        let mut mask = aes::Block::clone_from_slice(sample);
-        self.hp.encrypt_block(&mut mask);
+        let sample = packet.get(body.start + 4..)?.first_chunk()?;
+        let mask = self.hp.encrypt(*sample);
         let mut head = packet[..body.start].to_vec();
         head[0] ^= mask[0] & 0x0f;
         let pn_len = usize::from(head[0] & 3) + 1;
@@ -114,9 +110,7 @@ impl InitialKeys {
             *n ^= p;
         }
         let tag: [u8; TAG] = packet[end..body.end].try_into().ok()?;
-        self.aead
-            .decrypt_in_place_detached(&nonce.into(), &head, &mut frames, &tag.into())
-            .ok()?;
+        open_detached(&self.aead, nonce, &head, &mut frames, &tag)?;
         Some((pn, frames))
     }
 }

@@ -15,12 +15,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
-use aes::Aes128;
-use aes::cipher::{BlockEncrypt, KeyInit};
 use aws_lc_rs::{agreement, kem};
 use bytes::Bytes;
 use calibox_reality::fingerprint::{CHROME_ECH_PAYLOAD_LENS, chrome_client_hello_ech_slot};
-use chacha20poly1305::{ChaCha20Poly1305, aead::AeadInPlace};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::AeadInPlace};
 use rand::RngCore;
 
 use super::veil::{
@@ -28,7 +26,7 @@ use super::veil::{
     RecordDeframer, RecordSlice, TLS_CCS_RECORD, TLS_MAX_CIPHERTEXT_LEN, TLS_RECORD_HDR_LEN,
     next_tls_record,
 };
-use crate::crypto::AEAD_TAG_LEN;
+use crate::crypto::{AEAD_TAG_LEN, AesBlock};
 use crate::error::{AdtpError, Result};
 
 /// Fallback post-`ServerHello` encrypted handshake record lengths used before the first
@@ -77,7 +75,7 @@ const HELLO_RETRY_RANDOM: [u8; 32] = [
 #[derive(Clone)]
 struct EchKeyEntry {
     psk: [u8; 32],
-    check: Aes128,
+    check: AesBlock,
     aead: ChaCha20Poly1305,
 }
 
@@ -90,15 +88,15 @@ impl EchKeyEntry {
             .fill(&mut raw);
         Self {
             psk,
-            check: Aes128::new_from_slice(&raw[..16]).expect("16-byte key"),
+            check: AesBlock::new(&raw[..16]),
             aead: ChaCha20Poly1305::new_from_slice(&raw[16..48]).expect("32-byte key"),
         }
     }
 
     fn check_bytes(&self, seed: &[u8]) -> [u8; NONCE_LEN - SEED_LEN] {
-        let mut block = aes::Block::default();
+        let mut block = [0; 16];
         block[..SEED_LEN].copy_from_slice(seed);
-        self.check.encrypt_block(&mut block);
+        let block = self.check.encrypt(block);
         [block[0], block[1], block[2], block[3]]
     }
 }

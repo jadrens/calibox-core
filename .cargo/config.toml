@@ -1,3 +1,8 @@
 [env]
 AWS_LC_SYS_USE_SYSTEM = "0"
 AWS_LC_SYS_STATIC = "1"
+
+# On ARM the `aes` and `polyval` crates only use the instructions of the CPU when told to. They
+# still check at run time that it has them.
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["--cfg", "aes_armv8", "--cfg", "polyval_armv8"]

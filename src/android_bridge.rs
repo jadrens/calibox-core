@@ -1776,7 +1776,10 @@ fn prepare_profile(raw: &str, validation_path: &Path, opts: &PrepareOptions) -> 
     let warnings = Warnings::default();
     // Xray and sing-box profiles become Clash profiles here, so an override always sees either
     // the Clash or the native form.
-    let mut root = calibox_convert::normalize(calibox_convert::parse_document(&raw)?, &warnings)?;
+    let mut root = match calibox_convert::parse_links(&raw, &[], &warnings) {
+        Some(links) => links?,
+        None => calibox_convert::normalize(calibox_convert::parse_document(&raw)?, &warnings)?,
+    };
     let root = &mut root;
 
     if let Some(override_text) = &opts.override_yaml
@@ -2950,6 +2953,20 @@ route:
                 None => std::env::remove_var("CALIBOX_SYNC_TO_VPN"),
             }
         }
+    }
+
+    #[test]
+    fn a_profile_can_be_a_list_of_share_links() {
+        let raw = "vless://11111111-1111-4111-8111-111111111111@192.0.2.9:443?security=tls&sni=a.test#edge\n";
+        let output = prepare_profile(
+            raw,
+            Path::new("/tmp/profile.yaml"),
+            &PrepareOptions::default(),
+        )
+        .unwrap();
+        let cfg = Config::parse(Path::new("runtime.yaml"), &output).unwrap();
+        assert_eq!(cfg.outbounds[0].name, "edge");
+        assert_eq!(cfg.groups[0].proxies, ["edge"]);
     }
 
     #[test]

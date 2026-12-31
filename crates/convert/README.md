@@ -24,9 +24,12 @@ Clash    ───────────────────────�
 
 Xray and sing-box are first translated to a Clash profile. Defaults, pruning and VPN restrictions exist once, in `clash.rs`, and profile overrides of the Android app apply to every format in the Clash form. `rule.rs` holds the route conditions, `json.rs` and `yaml.rs` the parsers.
 
+`links.rs` reads share links such as `vless://` into Clash proxies.
+
 To add a format, write a `to_clash` function that fills a `Builder`, then add it to `Format`.
 
 ## Users
 
 - `calibox-core convert` (`src/convert_cli.rs`)
+- `calibox-core add-nodes` (`src/add_nodes_cli.rs`)
 - Profile preparation in the Android app and daemon (`src/android_bridge.rs`)

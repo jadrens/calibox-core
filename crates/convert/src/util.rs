@@ -107,3 +107,12 @@ pub(crate) fn sorted(map: &Map<String, Value>) -> Vec<(&String, &Value)> {
     items.sort_by_key(|(key, _)| *key);
     items
 }
+
+/// `name`, or `name 2`, `name 3` and so on if it is taken.
+pub fn unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let numbered = (2..).map(|n| format!("{name} {n}"));
+    std::iter::once(name.to_owned())
+        .chain(numbered)
+        .find(|name| !taken(name))
+        .unwrap()
+}

@@ -45,7 +45,7 @@ impl UdpCarrier {
             let _ = sock.set_only_v6(false);
         }
         // Best-effort enlarged socket buffers for burst tolerance.
-        calibox_transport::net::tune_udp_socket(&sock, 2 * 1024 * 1024);
+        calibox_transport::net::tune_udp_socket(&sock, 7 * 1024 * 1024);
 
         calibox_transport::net::mark_with_bind(&sock, bind)?;
         if let Some(ref iface) = bind.interface {

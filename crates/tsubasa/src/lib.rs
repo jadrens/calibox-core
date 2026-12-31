@@ -19,6 +19,7 @@ pub mod obfs;
 pub mod pathmemory;
 pub mod ports;
 pub mod pq;
+pub mod sites;
 pub mod sizing;
 pub mod stream;
 pub mod subscribe;
@@ -538,15 +539,20 @@ pub fn from_link_config(cfg: &subscribe::LinkConfig) -> Result<Proxy> {
         Some(raw) if !raw.trim().is_empty() => raw.parse::<sizing::Policy>()?,
         _ => sizing::Policy::Auto,
     };
+    // Where a link names ports the session goes to those and to no other.
+    let port = match cfg.ports.first() {
+        Some(&first) if !cfg.ports.contains(&cfg.port) => first,
+        _ => cfg.port,
+    };
     let mut servers = Vec::new();
     for &p in &cfg.ports {
-        if p != cfg.port && p != 0 {
+        if p != port && p != 0 {
             servers.push(link::format_host_port(&cfg.host, p));
         }
     }
     let proxy = Proxy {
         server: cfg.host.clone(),
-        port: cfg.port,
+        port,
         servers,
         password: cfg.password.clone(),
         transport,
@@ -798,5 +804,569 @@ mod tests {
         assert_eq!(auto_proxy.obfs_prefix, ObfsPrefix::Auto);
         assert_eq!(auto_proxy.obfs_prefix.to_mode_for(false), obfs::Mode::Plain);
         assert_eq!(auto_proxy.obfs_prefix.to_mode_for(true), obfs::Mode::Tls);
+    }
+}
+
+#[doc(hidden)]
+pub mod fuzz {
+    use std::net::SocketAddr;
+    use std::sync::{Arc, OnceLock};
+    use std::time::{Duration, Instant};
+
+    use aes::Aes128;
+
+    use crate::crypto::{
+        CAP_BRIEF, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, Psk, VERSION, append_hs_fields_with_path,
+        is_handshake_init, new_session_from_dh, parse_counter, parse_hs_fields_with_path,
+        peek_session_id,
+    };
+    use crate::faketcp::Endpoint as FakeTcpEndpoint;
+    use crate::faketcp::wire::{
+        TCP_HDR_LEN, build_packet, cut as faketcp_cut, parse_packet, parse_segment,
+        parse_syn_options, record_len,
+    };
+    use crate::link::{DATA_HDR, Link, LinkEvent, PROBEREQ_HDR, STREAM_HDR};
+    use crate::mimic::clienthello::{
+        ECH_PAYLOAD_LENS, ParsedClientHello, build_client_hello, check_server_hello,
+        chrome_transport_params, ech_body, parse_client_hello, parse_client_hello_fields,
+        parse_ech_body, parse_server_hello,
+    };
+    use crate::mimic::quic::{
+        CryptoAssembler, FRAME_ACK, FRAME_CONNECTION_CLOSE, InitialSecrets, MAX_CRYPTO_STREAM,
+        QuicFrame, SHORT_CONN_ID_LEN, ShortHeader, append_crypto_frame, append_varint,
+        derive_initial_secrets, handshake_hp, is_early_packet, long_header_cids,
+        open_handshake_packet, parse_frames as parse_quic_frames, parse_handshake_header,
+        parse_initial_header, read_varint, varint_len,
+    };
+    use crate::mimic::tls::{SegAcceptor, SegFrom, TLS_SEGMENT, append_record, cut_record};
+    use crate::ports::MAX_PORTS;
+    use crate::pq::{HYBRID_KEM_KEY_SIZE, KemFrame, PQ_KEM_HDR};
+    use crate::stream::tally::{Arrivals, MAX_STRIPES_NAMED, append_tally, read_tally};
+    use crate::stream::wire::{
+        F_ACK_FREQ, F_DATAGRAM, F_GONE, F_MAX_DATA, F_MEMBER, F_OPEN, F_PING, F_REPAIR, F_RESET,
+        F_STREAM, F_TALLY, F_WINDOWS, Frame, Reader as StreamReader, append_ack_freq,
+        append_datagram, append_max_data, append_member, append_open, append_repair,
+        append_report_part, append_reset, append_stream, append_windows, own_part,
+        parse_packet as parse_stream_packet, put_uv, read_uv, uv_len,
+    };
+
+    struct FuzzFixtures {
+        psk: Psk,
+        initial: InitialSecrets,
+        hs_hp: Aes128,
+        sh_cli: ShortHeader,
+        sh_srv: ShortHeader,
+        base_ch: ParsedClientHello,
+    }
+
+    fn fixtures() -> &'static FuzzFixtures {
+        static FIX: OnceLock<FuzzFixtures> = OnceLock::new();
+        FIX.get_or_init(|| {
+            let psk = Psk::from_raw([0x37; 32]);
+            let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+            let initial = derive_initial_secrets(&dcid).expect("derive initial secrets");
+            let eph_c = [0x11u8; 32];
+            let eph_s = [0x22u8; 32];
+            let hs_hp = handshake_hp(&psk, &eph_c, &eph_s).expect("handshake hp");
+            let sh_cli = ShortHeader::new(&psk, true);
+            let sh_srv = ShortHeader::new(&psk, false);
+            let ch_raw = build_client_hello(
+                "www.example.com",
+                &[0x42u8; HYBRID_KEM_KEY_SIZE],
+                &[0x24u8; 32],
+                &vec![0x55u8; ECH_PAYLOAD_LENS[0]],
+                &chrome_transport_params(),
+            )
+            .expect("build base ClientHello");
+            let (base_ch, _) = parse_client_hello(&ch_raw).expect("parse base ClientHello");
+            FuzzFixtures {
+                psk,
+                initial,
+                hs_hp,
+                sh_cli,
+                sh_srv,
+                base_ch,
+            }
+        })
+    }
+
+    fn normalize_quic_frames<'a>(frames: Vec<QuicFrame<'a>>) -> Vec<QuicFrame<'a>> {
+        let mut out: Vec<QuicFrame<'a>> = Vec::with_capacity(frames.len());
+        for f in frames {
+            match (out.last_mut(), f) {
+                (Some(QuicFrame::Padding(prev)), QuicFrame::Padding(n)) => {
+                    *prev += n;
+                }
+                (_, other) => out.push(other),
+            }
+        }
+        out
+    }
+
+    fn fuzz_quic(data: &[u8], fix: &FuzzFixtures) {
+        let _ = is_early_packet(data);
+        if let Some((dcid, scid)) = long_header_cids(data) {
+            assert!(7 + dcid.len() + scid.len() <= data.len());
+        }
+        let _ = ShortHeader::is_short_header(data);
+        if let Some(dcid) = ShortHeader::peek_dcid(data) {
+            assert_eq!(dcid.len(), SHORT_CONN_ID_LEN);
+        }
+        for (sh, peer) in [(&fix.sh_cli, &fix.sh_srv), (&fix.sh_srv, &fix.sh_cli)] {
+            let _ = sh.peek_sid(data);
+            if let Some(inner) = sh.unwrap(data) {
+                assert!(inner.len() < data.len());
+                let rewrapped = peer.wrap(&inner);
+                assert_eq!(rewrapped.len(), inner.len() + peer.overhead());
+            }
+        }
+
+        let mut vcur = data;
+        for _ in 0..32 {
+            let Some((val, consumed)) = read_varint(vcur) else {
+                break;
+            };
+            assert!((1..=8).contains(&consumed));
+            assert!(consumed <= vcur.len());
+            assert!(val < (1u64 << 62));
+
+            let mut re = Vec::with_capacity(8);
+            append_varint(&mut re, val, 0);
+            assert_eq!(re.len(), varint_len(val));
+            assert!(re.len() <= consumed);
+            assert_eq!(read_varint(&re), Some((val, re.len())));
+
+            let mut re_wide = Vec::with_capacity(consumed);
+            append_varint(&mut re_wide, val, consumed);
+            assert_eq!(re_wide.len(), consumed);
+            assert_eq!(read_varint(&re_wide), Some((val, consumed)));
+
+            vcur = &vcur[consumed..];
+        }
+
+        if let Ok(hdr) = parse_initial_header(data) {
+            assert!(hdr.dcid.len() <= 20);
+            assert!(hdr.scid.len() <= 20);
+            assert!(hdr.pn_offset < hdr.end);
+            assert!(hdr.end <= data.len());
+            assert!(hdr.token.len() < hdr.pn_offset);
+            let _ = fix.initial.client.open(&data[..hdr.end], hdr.pn_offset, -1);
+        }
+        if data.len() >= 16 {
+            let raw_off = usize::from(u16::from_be_bytes([data[0], data[1]]));
+            let raw_largest = i64::from_be_bytes(data[2..10].try_into().unwrap());
+            let _ = fix.initial.client.open(&data[10..], raw_off, raw_largest);
+            let _ =
+                fix.initial
+                    .client
+                    .open(&data[10..], usize::MAX - (raw_off & 0x3f), raw_largest);
+        }
+
+        if let Ok((dcid, scid, pn_off, end)) = parse_handshake_header(data) {
+            assert!(dcid.len() <= 20);
+            assert!(scid.len() <= 20);
+            assert!(pn_off < end);
+            assert!(end <= data.len());
+            if let Ok((_pn, payload)) = open_handshake_packet(&fix.hs_hp, &data[..end]) {
+                assert!(payload.len() + 4 <= end);
+            }
+        }
+        let _ = open_handshake_packet(&fix.hs_hp, data);
+
+        if let Ok(frames) = parse_quic_frames(data) {
+            assert!(frames.len() <= data.len());
+            let mut asm = CryptoAssembler::new();
+            let mut re = Vec::with_capacity(data.len() + 16);
+            for f in &frames {
+                match f {
+                    QuicFrame::Padding(n) => {
+                        assert!(*n > 0 && *n <= data.len());
+                        re.resize(re.len() + *n, 0);
+                    }
+                    QuicFrame::Ping => re.push(0x01),
+                    QuicFrame::Ack {
+                        largest,
+                        delay,
+                        first_range,
+                        ranges,
+                    } => {
+                        assert!(ranges.len() <= data.len());
+                        re.push(FRAME_ACK as u8);
+                        append_varint(&mut re, *largest, 0);
+                        append_varint(&mut re, *delay, 0);
+                        append_varint(&mut re, ranges.len() as u64, 0);
+                        append_varint(&mut re, *first_range, 0);
+                        for &(gap, len) in ranges {
+                            append_varint(&mut re, gap, 0);
+                            append_varint(&mut re, len, 0);
+                        }
+                    }
+                    QuicFrame::Crypto {
+                        offset,
+                        data: chunk,
+                    } => {
+                        assert!(chunk.len() <= data.len());
+                        let _ = asm.add(*offset, chunk);
+                        assert!(asm.contiguous().len() <= MAX_CRYPTO_STREAM);
+                        append_crypto_frame(&mut re, *offset, chunk, 0, 0);
+                    }
+                    QuicFrame::ConnectionClose { error_code, reason } => {
+                        assert!(reason.len() <= data.len());
+                        re.push(FRAME_CONNECTION_CLOSE as u8);
+                        append_varint(&mut re, *error_code, 0);
+                        append_varint(&mut re, 0, 0);
+                        append_varint(&mut re, reason.len() as u64, 0);
+                        re.extend_from_slice(reason);
+                    }
+                }
+            }
+            let reparsed = parse_quic_frames(&re).expect("re-encoded QUIC frames must parse");
+            assert_eq!(
+                normalize_quic_frames(reparsed),
+                normalize_quic_frames(frames)
+            );
+        }
+    }
+
+    fn fuzz_tls_and_clienthello(data: &[u8], fix: &FuzzFixtures) {
+        if let Some(payload) = parse_ech_body(data) {
+            assert!(payload.len() + 10 <= data.len());
+            let cfg = data[5];
+            let enc_len = usize::from(u16::from_be_bytes([data[6], data[7]]));
+            let enc = &data[8..8 + enc_len];
+            let re = ech_body(cfg, enc, payload);
+            assert_eq!(re.len(), data.len());
+            assert_eq!(parse_ech_body(&re), Some(payload));
+        }
+
+        if let Ok((ch, consumed)) = parse_client_hello(data) {
+            assert!(consumed <= data.len());
+            let _ = ch.server_name();
+            let _ = ch.key_shares();
+            let _ = ch.supported_versions();
+            let extracted = ch.extract_mimic_fields();
+            assert_eq!(parse_client_hello_fields(data).is_ok(), extracted.is_some());
+
+            let re = ch.marshal();
+            assert_eq!(re.len(), consumed);
+            assert_eq!(&re[..], &data[..consumed]);
+            let (ch2, c2) = parse_client_hello(&re).expect("re-encoded ClientHello must parse");
+            assert_eq!(ch2, ch);
+            assert_eq!(c2, consumed);
+        } else {
+            assert!(parse_client_hello_fields(data).is_err());
+        }
+
+        if let Ok((sh, consumed)) = parse_server_hello(data) {
+            assert!(consumed <= data.len());
+            let _ = sh.selected_version();
+            let _ = sh.server_key_share();
+            let _ = sh.hybrid_share();
+            let _ = check_server_hello(&fix.base_ch, &sh);
+
+            let re = sh.marshal();
+            assert_eq!(re.len(), consumed);
+            assert_eq!(&re[..], &data[..consumed]);
+            let (sh2, c2) = parse_server_hello(&re).expect("re-encoded ServerHello must parse");
+            assert_eq!(sh2, sh);
+            assert_eq!(c2, consumed);
+        }
+
+        let mut rcur = data;
+        for _ in 0..16 {
+            let Some((typ, body, rest)) = cut_record(rcur) else {
+                break;
+            };
+            assert_eq!(5 + body.len() + rest.len(), rcur.len());
+            let ver = u16::from_be_bytes([rcur[1], rcur[2]]);
+            let mut re = Vec::with_capacity(5 + body.len());
+            append_record(&mut re, typ, ver, body);
+            let (rtyp, rbody, rrest) = cut_record(&re).expect("re-encoded TLS record must cut");
+            assert_eq!(rtyp, typ);
+            assert_eq!(rbody, body);
+            assert!(rrest.is_empty());
+            rcur = rest;
+        }
+
+        if data.len() >= 10 {
+            let acceptor = SegAcceptor::new(vec![fix.psk.clone()], CAP_PQ | CAP_STREAM);
+            let addr: SocketAddr = "198.51.100.1:443".parse().unwrap();
+            let split = (usize::from(data[0]) % data.len().max(1)).clamp(1, data.len());
+            let raw_at = i64::from_be_bytes(data[1..9].try_into().unwrap()) as isize;
+            let _ = acceptor.offer(
+                SegFrom {
+                    addr,
+                    at: 0,
+                    most: TLS_SEGMENT,
+                },
+                &data[..split],
+            );
+            let _ = acceptor.offer(
+                SegFrom {
+                    addr,
+                    at: raw_at,
+                    most: usize::from(data[9]) * 8,
+                },
+                &data[split..],
+            );
+        }
+    }
+
+    fn fuzz_faketcp(data: &[u8]) {
+        let (mss, scale) = parse_syn_options(data);
+        assert!(mss >= 1);
+        assert!((-1..=14).contains(&scale));
+
+        let rlen = record_len(data);
+        let (first, rest) = faketcp_cut(data);
+        assert_eq!(first.len() + rest.len(), data.len());
+        if rlen > 0 && rlen < data.len() {
+            assert_eq!(first.len(), rlen);
+        }
+
+        match parse_segment(data) {
+            Ok(seg) => {
+                assert!(seg.whole_tcp.len() <= data.len());
+                assert_eq!(
+                    TCP_HDR_LEN + seg.options.len() + seg.payload.len(),
+                    seg.whole_tcp.len()
+                );
+                let (smss, sscale) = parse_syn_options(seg.options);
+                assert!(smss >= 1 && (-1..=14).contains(&sscale));
+                assert_eq!(parse_packet(data).is_ok(), seg.is_sound());
+
+                if let Some(re) = build_packet(&seg) {
+                    let reparsed =
+                        parse_packet(&re).expect("rebuilt faketcp packet must pass checksum");
+                    assert_eq!(reparsed.src_ip, seg.src_ip);
+                    assert_eq!(reparsed.dst_ip, seg.dst_ip);
+                    assert_eq!(reparsed.src_port, seg.src_port);
+                    assert_eq!(reparsed.dst_port, seg.dst_port);
+                    assert_eq!(reparsed.seq, seg.seq);
+                    assert_eq!(reparsed.ack, seg.ack);
+                    assert_eq!(reparsed.flags, seg.flags);
+                    assert_eq!(reparsed.window, seg.window);
+                    assert_eq!(reparsed.ttl, seg.ttl);
+                    assert_eq!(reparsed.options, seg.options);
+                    assert_eq!(reparsed.payload, seg.payload);
+                }
+
+                let ep = FakeTcpEndpoint::new_client(
+                    seg.dst_ip,
+                    seg.dst_port,
+                    seg.src_ip,
+                    seg.src_port,
+                    seg.ack,
+                );
+                let _ = ep.on_packet(data);
+            }
+            Err(_) => {
+                assert!(parse_packet(data).is_err());
+            }
+        }
+    }
+
+    fn fuzz_stream(data: &[u8]) {
+        let mut ucur = data;
+        for _ in 0..32 {
+            let Some((val, consumed)) = read_uv(ucur) else {
+                break;
+            };
+            assert!((1..=10).contains(&consumed));
+            assert!(consumed <= ucur.len());
+            let mut re = Vec::with_capacity(10);
+            put_uv(&mut re, val);
+            assert_eq!(re.len(), uv_len(val));
+            assert!(re.len() <= consumed);
+            assert_eq!(read_uv(&re), Some((val, re.len())));
+            ucur = &ucur[consumed..];
+        }
+
+        let own = own_part(data);
+        assert!(own.len() <= data.len());
+
+        let mut tr = StreamReader::new(data);
+        if let Some(tally) = read_tally(&mut tr) {
+            let consumed = data.len() - tr.b.len();
+            assert!(consumed <= data.len());
+            assert!(tally.stripes.len() <= MAX_STRIPES_NAMED);
+
+            let mut re = Vec::new();
+            append_tally(&mut re, &tally);
+            let mut rr = StreamReader::new(&re[1..]);
+            let reparsed = read_tally(&mut rr).expect("re-encoded Tally must decode");
+            assert_eq!(reparsed, tally);
+            assert!(rr.b.is_empty());
+        }
+
+        if let Ok(parsed) = parse_stream_packet(data) {
+            let mut reports = Vec::new();
+            let mut body_frames: Vec<&Frame<'_>> = Vec::new();
+            let mut payload_sum = 0usize;
+            for f in &parsed.frames {
+                payload_sum += f.data.len() + f.addr.len();
+                match f.typ {
+                    F_TALLY => append_tally(&mut reports, f.tally.as_ref().unwrap()),
+                    F_GONE => reports.push(F_GONE),
+                    _ => body_frames.push(f),
+                }
+            }
+            assert!(payload_sum <= data.len());
+
+            let mut re = Vec::with_capacity(data.len() + 16);
+            if parsed.pn == 0 && reports.is_empty() {
+                re.extend_from_slice(&[0x00, 0x00]);
+            } else {
+                append_report_part(&mut re, &reports);
+            }
+            if parsed.pn != 0 {
+                put_uv(&mut re, parsed.pn);
+                put_uv(&mut re, parsed.below);
+                for f in body_frames {
+                    match f.typ {
+                        F_STREAM => append_stream(&mut re, f.id, f.off, f.data, f.fin),
+                        F_MAX_DATA => append_max_data(&mut re, f.id, f.max),
+                        F_WINDOWS => append_windows(&mut re, f.id, f.max),
+                        F_RESET => append_reset(&mut re, f.id, f.code),
+                        F_OPEN => append_open(&mut re, f.id, f.addr),
+                        F_PING => re.push(F_PING),
+                        F_ACK_FREQ => append_ack_freq(&mut re, f.id, f.max, f.off),
+                        F_DATAGRAM => append_datagram(&mut re, f.id, f.data),
+                        F_MEMBER => append_member(&mut re, f.id as usize, f.off),
+                        F_REPAIR => {
+                            append_repair(&mut re, f.off, f.max, f.id as usize, f.seed, f.data)
+                        }
+                        other => unreachable!("unexpected stream frame {other:#x}"),
+                    }
+                }
+            }
+            let reparsed = parse_stream_packet(&re).expect("re-encoded stream packet must parse");
+            assert_eq!(reparsed.pn, parsed.pn);
+            assert_eq!(reparsed.below, parsed.below);
+            assert_eq!(reparsed.frames, parsed.frames);
+        }
+
+        if data.len() >= 16 {
+            let mut arr = Arrivals::new();
+            let t0 = Instant::now();
+            for (idx, chunk) in data.chunks_exact(8).take(8).enumerate() {
+                let pn = u64::from_be_bytes(chunk.try_into().unwrap()).max(1);
+                arr.add(pn, t0 + Duration::from_millis(idx as u64), true);
+            }
+            let _ = arr.settle(t0 + Duration::from_millis(50));
+            let _ = arr.settle_due();
+        }
+    }
+
+    fn fuzz_crypto_pq_and_link(data: &[u8], fix: &FuzzFixtures) {
+        let _ = is_handshake_init(data);
+        let _ = peek_session_id(data);
+        if let Some(first8) = data.first_chunk::<8>() {
+            let ctr = u64::from_be_bytes(*first8);
+            let (_up, path, num) = parse_counter(ctr);
+            assert!(path <= 0x7f);
+            assert!(num < (1u64 << 56));
+        }
+
+        if let Some((versions, caps, path_join)) = parse_hs_fields_with_path(data) {
+            assert!(versions.len() <= data.len());
+            if versions.len() <= u8::MAX as usize {
+                let mut re = Vec::with_capacity(24 + versions.len());
+                append_hs_fields_with_path(&mut re, &versions, caps, path_join);
+                let reparsed =
+                    parse_hs_fields_with_path(&re).expect("re-encoded hs fields must parse");
+                assert_eq!(reparsed, (versions, caps, path_join));
+            }
+        }
+
+        if let Some(kf) = KemFrame::decode(data) {
+            assert!(PQ_KEM_HDR + kf.data.len() <= data.len());
+            let re = kf.encode();
+            assert_eq!(KemFrame::decode(&re).as_ref(), Some(&kf));
+            let exact = kf
+                .encode_padded(0)
+                .expect("decoded KemFrame must encode_padded");
+            assert_eq!(exact.len(), PQ_KEM_HDR + kf.data.len());
+            assert_eq!(&exact[1..], &data[1..exact.len()]);
+            assert_eq!(KemFrame::decode(&exact), Some(kf));
+        }
+
+        let dh = [0x91u8; 32];
+        let eph_c = [0x12u8; 32];
+        let eph_s = [0x34u8; 32];
+        let now = Instant::now();
+
+        for caps in [
+            CAP_STREAM | CAP_DATAGRAM | CAP_BRIEF,
+            CAP_PQ | CAP_STREAM | CAP_DATAGRAM,
+        ] {
+            let cli_sess = Arc::new(
+                new_session_from_dh(
+                    &fix.psk,
+                    &dh,
+                    &eph_c,
+                    &eph_s,
+                    0x1020_3040,
+                    true,
+                    VERSION,
+                    caps,
+                    caps,
+                )
+                .expect("test client session"),
+            );
+            let srv_sess = Arc::new(
+                new_session_from_dh(
+                    &fix.psk,
+                    &dh,
+                    &eph_c,
+                    &eph_s,
+                    0x1020_3040,
+                    false,
+                    VERSION,
+                    caps,
+                    caps,
+                )
+                .expect("test server session"),
+            );
+            let srv_link = Link::new(srv_sess, None);
+            let _ = srv_link.open_packet_outcome(data, now);
+
+            if (caps & CAP_PQ) == 0 {
+                let _ = srv_link.seal_keepalive_on(0, false, now);
+                let _ = srv_link.seal_keepalive_on(0, false, now);
+            }
+
+            let path = data.first().map(|b| b & 0x07).unwrap_or(0);
+            let (_ctr, sealed) = cli_sess.seal(path, data).expect("seal fuzzed inner frame");
+            if let Ok(outcome) = srv_link.open_unwrapped_with_overhead(&sealed, 0, now) {
+                match outcome.event {
+                    LinkEvent::Stream { data: payload, .. } => {
+                        assert!(STREAM_HDR + payload.len() <= data.len());
+                    }
+                    LinkEvent::Data { data: payload, .. } => {
+                        assert!(DATA_HDR + payload.len() <= data.len());
+                    }
+                    LinkEvent::ProbeReq { specs, .. } => {
+                        assert!(PROBEREQ_HDR + specs.len() * 3 <= data.len());
+                    }
+                    LinkEvent::Kem(kf) => {
+                        assert!(PQ_KEM_HDR + kf.data.len() <= data.len());
+                    }
+                    LinkEvent::Keepalive | LinkEvent::Probe { .. } | LinkEvent::None => {}
+                }
+                if let Some(ports) = outcome.declared_ports {
+                    assert!(ports.len() <= MAX_PORTS);
+                }
+            }
+        }
+    }
+
+    pub fn fuzz_wire(data: &[u8]) {
+        let fix = fixtures();
+        fuzz_quic(data, fix);
+        fuzz_tls_and_clienthello(data, fix);
+        fuzz_faketcp(data);
+        fuzz_stream(data);
+        fuzz_crypto_pq_and_link(data, fix);
     }
 }

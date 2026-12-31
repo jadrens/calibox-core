@@ -12,6 +12,18 @@
 
 版权仍归你所有。除了按本项目的许可证（通常是 GPL）公开，协议还允许 Jadren 按其他条款免费、非商业地分发你的贡献，例如上架应用商店，或与 `crates/tsubasa/` 一起发布。
 
+### 增量 CI
+
+功能分支按与 `dev` 合并基点的差异选测。Rust 源文件按 Cargo 反向依赖选择测试组，保留格式、编译、Android 和 Windows 检查。未知路径全跑。合入 `dev` 时，只有合并树与来源提交完全一致，且依赖清单、锁文件和 Cargo 配置未变，才逐项复用本仓库来源提交成功的 push CI 中实际通过的任务。其余任务补跑。`main` 和 `dev` 都保存 Rust 缓存。
+
+在 `changes` 日志查看选择和复用结果。手动运行 CI 并留空 `repeat` 可强制全跑。修改测试分组时同步更新 `tools/ci_plan.py` 和 `tools/test_ci_plan.py`。
+
+### 发布缓存
+
+发布标签须指向当前 `main` 提交并匹配 `VERSION`。标签任务只派发，实际构建和发布请查看 `main` 上的 `Release <tag>`。构建和发布前都会核对标签指向。只有 `main` 保存发布依赖缓存，按目标平台和发行版隔离。首次构建或缓存被淘汰后会重新编译。
+
+手动运行 Release 时留空全部输入可试构建，不会发布。若只有安装测试失败，保持 `main` 不变，按 `.github/workflows/release.yml` 顶部示例重试。传入实际构建的运行 ID 和失败的镜像列表，标签派发任务没有安装包。
+
 ### 开发
 
 ```sh
@@ -25,7 +37,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 | --- | --- |
 | `src/` | 引擎、热重载、命令行入口、Android 接口 |
 | `crates/` | 各协议、路由、DNS、TUN 等独立模块 |
-| `dashboard/` | [Web 控制面板](dashboard/README.md) |
+| `client-dashboard/` | [客户端控制面板](client-dashboard/README.md) |
+| `server-panel/` | [服务端面板](server-panel/README.md)，独立的守护程序和网页 |
 | `docs/site/` | [文档网站](docs/site/README.md) |
 | `tests/interop/` | 互通测试和性能测试脚本 |
 
@@ -43,6 +56,18 @@ Report security vulnerabilities privately, as described in the [security policy]
 
 You keep your copyright. Your contribution is published under the licence of the project, normally the GPL. The agreement also lets Jadren distribute it under other terms as long as this is free and non-commercial, for example in app stores or together with `crates/tsubasa/`.
 
+### Incremental CI
+
+Feature pushes compare against the merge base with `dev`. Rust source changes select test groups by reverse Cargo dependencies and retain formatting, compile, Android and Windows checks. Unknown paths trigger all jobs. On `dev`, a merge with the same tree as its second parent can reuse individual passing jobs from that parent's successful same-repository push CI. Manifest, lockfile or Cargo configuration changes force a full run. All missing jobs run on `dev`. Both `main` and `dev` save Rust caches.
+
+See the `changes` log for selected and reused jobs. Dispatch CI with an empty `repeat` to force a full run. Update `tools/ci_plan.py` and `tools/test_ci_plan.py` when changing test groups.
+
+### Release caches
+
+Tag the current `main` commit with the value of `VERSION`. The tag run only dispatches. Follow `Release <tag>` on `main` for the build and publication. Both stages verify the tag commit. Only `main` saves release dependency caches, separated by target and edition. Cold or evicted caches require recompilation.
+
+Dispatch Release with all inputs blank for a dry run. If only installation tests failed, keep `main` unchanged and follow the retry example in `.github/workflows/release.yml`. Supply the build run ID and failed images. The tag dispatcher has no packages.
+
 ### Development
 
 ```sh
@@ -56,7 +81,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 | --- | --- |
 | `src/` | Engine, hot reload, command line, Android interface |
 | `crates/` | Modules for protocols, routing, DNS, TUN and more |
-| `dashboard/` | [Web dashboard](dashboard/README.md) |
+| `client-dashboard/` | [Client web dashboard](client-dashboard/README.md) |
+| `server-panel/` | [Server panel](server-panel/README.md), a daemon of its own with its web pages |
 | `docs/site/` | [Documentation site](docs/site/README.md) |
 | `tests/interop/` | Interoperability tests and benchmarks |
 

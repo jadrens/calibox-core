@@ -125,12 +125,7 @@ impl Config {
         if self.api.enable {
             let api = self.api.listen;
             ensure!(
-                api.ip().is_loopback()
-                    || self
-                        .api
-                        .secret
-                        .as_ref()
-                        .is_some_and(|s| !s.trim().is_empty()),
+                api.ip().is_loopback() || self.api.has_secret(),
                 "non-loopback API requires secret"
             );
         }

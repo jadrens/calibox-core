@@ -227,8 +227,8 @@ impl Endpoint {
         });
         st.mss = mss;
         st.most = h.maxseg.filter(|&m| m > 0).unwrap_or(mss);
-        st.theirs = h.theirs_scale;
-        st.own = h.own_scale;
+        st.theirs = h.theirs_scale.min(14);
+        st.own = h.own_scale.min(14);
         let scale_unit = 1u32 << st.scale();
         st.win = match h.repair_window.filter(|&w| w > 0) {
             Some(w) => whole(w, scale_unit),
@@ -724,5 +724,30 @@ mod tests {
         let (rep, _) = client.on_packet(&exact_rst);
         assert!(rep.is_none());
         assert!(client.is_over());
+    }
+
+    #[test]
+    fn endpoint_from_kernel_scale_bounds() {
+        let ep = Endpoint::from_kernel(
+            "10.0.0.2".parse().unwrap(),
+            443,
+            "10.0.0.1".parse().unwrap(),
+            51001,
+            KernelHandover {
+                snd_seq: 100,
+                rcv_seq: 200,
+                theirs_scale: 64,
+                own_scale: 64,
+                maxseg: Some(1440),
+                repair_window: Some(65535),
+                hops: None,
+                last_ip_id: None,
+                last_label: None,
+            },
+        );
+        assert!(ep.established());
+        let pkt = ep.seal(b"ping").unwrap();
+        let seg = parse_packet(&pkt).unwrap();
+        assert_eq!(seg.payload, b"ping");
     }
 }

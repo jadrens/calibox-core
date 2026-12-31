@@ -50,7 +50,7 @@ inbounds:
     # tail-repair: true                         # 条带尾部前向冗余修复．默认：true
     # stream-window: 8388608                    # 单流接收窗口字节数（0 使用默认 8 MiB）
     # conn-window: 33554432                     # 连接总接收窗口字节数（0 使用默认 32 MiB）
-    # send-buffer: 8388608                      # 单流发送缓冲字节数（0 使用默认 8 MiB）
+    # send-buffer: 8388608                      # 一个连接内所有流共用的发送缓冲字节数（0 使用默认 8 MiB）
     # max-streams: 1024                         # 最大并发流数（0 使用默认 1024）
     # max-rate: '500Mbps'                       # 流发送总速率上限（如 100M、1Gbps）
     # idle-timeout: 120                         # 流空闲超时秒数．默认：120
@@ -139,7 +139,7 @@ Linux 下每个 UDP 端口通过 `SO_REUSEPORT` 并行接收的协程数．可�
 
 **`stream-window` / `conn-window` / `send-buffer` / `max-streams`**: `integer`
 
-单流接收窗口（默认 `8 MiB`）、连接总接收窗口（默认 `32 MiB`）、单流发送缓冲（默认 `8 MiB`）与最大并发流数（默认 `1024`）．填 `0` 或省略时使用默认值．
+单流接收窗口（默认 `8 MiB`）、连接总接收窗口（默认 `32 MiB`）、一个连接内所有流共用的发送缓冲（默认 `8 MiB`）与最大并发流数（默认 `1024`）．填 `0` 或省略时使用默认值．
 
 **`max-rate`**: `string`
 

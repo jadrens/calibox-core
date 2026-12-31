@@ -895,7 +895,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   password: '<共享口令>'                    # 共享口令
   #   transport: auto                           # 传输层：udp（默认）| faketcp | auto（faketcp 支持 Linux 与 Windows x86_64）
   #   look: quic                                # 伪装模式：none（默认）| quic | tls
-  #   look-name: cover.example.org              # [可选] 伪装握手的 SNI 域名（默认取 server）
+  #   look-name: cover.example.org              # [可选] 伪装握手的 SNI 域名，可用逗号写多个（默认由内核挑选）
   #   allow-udp: true                           # 是否允许 UDP（默认 true）
 
   # - name: upstream-wg                         # [可选] WireGuard 出站（用户态运行，不创建网卡）

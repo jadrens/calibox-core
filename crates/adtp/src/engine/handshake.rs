@@ -27,6 +27,7 @@ use crate::wire::{
 pub(super) struct Handshake {
     pub(super) server_hello: ServerHello,
     pub(super) early_accepted: bool,
+    pub(super) rtt_us: u64,
     pub(super) peer_addr: SocketAddr,
     pub(super) carrier: Arc<dyn PacketCarrier>,
     pub(super) tx_keys: DirectionKeys,
@@ -44,6 +45,7 @@ pub(super) struct Attempt {
     c_sk: x25519_dalek::StaticSecret,
     early_keys: Option<EarlyKeys>,
     mac_keys: Option<([u8; 32], [u8; 32])>,
+    sent_at: Option<Instant>,
     pub(super) pkt: Vec<u8>,
 }
 
@@ -140,13 +142,17 @@ impl PoolInner {
             if Instant::now() >= deadline {
                 break;
             }
-            let attempt = attempts.last().unwrap();
+            if let Some(o) = &mut opening
+                && let Some(room) = syn_room.take()
+            {
+                let room = room.min(usize::from(config.mtu.initial));
+                o.fill_syn(attempts.last().unwrap(), room).await?;
+            }
+            let attempt = attempts.last_mut().unwrap();
+            attempt.sent_at.get_or_insert_with(Instant::now);
+            let attempt = &*attempt;
             match &mut opening {
                 Some(o) => {
-                    if let Some(room) = syn_room.take() {
-                        let room = room.min(usize::from(config.mtu.initial));
-                        o.fill_syn(attempt, room).await?;
-                    }
                     carrier.send_first(target, &o.flight(attempt)).await?;
                     o.send(attempt, &carrier, target, packet_size).await?;
                 }
@@ -208,6 +214,9 @@ impl PoolInner {
                         let Some((index, (server_hello, tx_keys, rx_keys))) = opened else {
                             continue;
                         };
+                        let rtt_us = attempts[index]
+                            .sent_at
+                            .map_or(0, |t| Instant::now().duration_since(t).as_micros() as u64);
                         for early in too_early {
                             let _ = inbound_tx.send(early);
                         }
@@ -215,6 +224,7 @@ impl PoolInner {
                             // The early packets are sealed for the last one.
                             early_accepted: server_hello.zero_rtt_accepted
                                 && index + 1 == attempts.len(),
+                            rtt_us,
                             server_hello,
                             peer_addr: inbound.src,
                             carrier,
@@ -289,6 +299,7 @@ impl PoolInner {
             c_sk,
             early_keys,
             mac_keys,
+            sent_at: None,
             pkt,
         })
     }

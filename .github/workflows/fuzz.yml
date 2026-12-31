@@ -60,6 +60,10 @@ jobs:
           - anytls_wire
           - sudoku_wire
           - naive_wire
+          - tsubasa_wire
+          - tuic_wire
+          - lfp_wire
+          - mitm_http
     steps:
       - name: Skip non-matching target on filtered dispatch
         id: filter

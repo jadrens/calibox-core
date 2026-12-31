@@ -181,6 +181,10 @@ pub(crate) struct Rate {
 
     // Startup HyStart++ conservative slow start on one-way queue.
     round_min_rtt: Duration,
+    /// How much longer than at its shortest the way back took, at the least, in the
+    /// last round and in the one under way.
+    back: Duration,
+    back_now: Option<Duration>,
     pub(crate) inflated_round: usize,
     pub(crate) hold: bool,
     pub(crate) ceiling: f64,
@@ -258,6 +262,8 @@ impl Rate {
             probe_rtt_min: Duration::ZERO,
             rng: Rng::from_clock(),
             round_min_rtt: Duration::ZERO,
+            back: Duration::ZERO,
+            back_now: None,
             inflated_round: 0,
             hold: false,
             ceiling: 0.0,
@@ -308,7 +314,22 @@ impl Rate {
         self.cwnd_gain = BBR_HIGH_GAIN;
     }
 
-    pub(crate) fn on_ack(&mut self, now: Instant, delivered: u64, rs: RateSample, inflight: usize) {
+    pub(crate) fn on_ack(
+        &mut self,
+        now: Instant,
+        delivered: u64,
+        mut rs: RateSample,
+        inflight: usize,
+    ) {
+        let inflight = inflight.saturating_sub(self.unheard());
+        if !rs.out.is_zero() && !rs.rtt.is_zero() {
+            // What the way back takes beyond its shortest is no queue of this
+            // sender's, and the path is no longer for it: an upload goes there
+            // beside the download.
+            let back = rs.rtt.saturating_sub(rs.out);
+            rs.rtt -= back;
+            self.back_now = Some(self.back_now.map_or(back, |b| b.min(back)));
+        }
         if !rs.out.is_zero() && (self.round_min_rtt.is_zero() || rs.out < self.round_min_rtt) {
             self.round_min_rtt = rs.out;
         }
@@ -329,6 +350,9 @@ impl Rate {
             self.check_full_pipe(rs);
             self.check_startup_queue(rs.app_limited);
             self.round_min_rtt = Duration::ZERO;
+            if let Some(back) = self.back_now.take() {
+                self.back = back;
+            }
             if self.q_seen {
                 self.q_last = self.q_round;
                 self.q_seen = false;
@@ -417,7 +441,7 @@ impl Rate {
                 self.advance_cycle(now, inflight);
             }
             BbrMode::ProbeRTT => {
-                if self.probe_rtt_until.is_none() && inflight <= self.cwnd() {
+                if self.probe_rtt_until.is_none() && inflight <= self.out_window() {
                     self.probe_rtt_until = Some(now + PROBE_RTT_TIME);
                     self.probe_rtt_from = self.round;
                 } else if let Some(until) = self.probe_rtt_until
@@ -833,12 +857,31 @@ impl Rate {
         }
     }
 
+    /// How many bytes may be in flight: on the way out, and arrived with word of
+    /// it still to come.
     pub(crate) fn cwnd(&self) -> usize {
+        self.out_window().saturating_add(self.unheard())
+    }
+
+    /// How much has arrived by the time that word of it, at its quickest, would be
+    /// here, and waits on the way back behind what else goes there. Counted as on
+    /// the way out, it would fill the window of a download beside an upload.
+    ///
+    /// No more than twice what the last round brought: `bw` is the most of many rounds,
+    /// and by it alone a path that suddenly delivers little, with its reports late, was
+    /// sent ever more, up to a hundred times what it takes.
+    pub(crate) fn unheard(&self) -> usize {
+        let rate = (self.bw.get() * self.loss_factor()).min(2.0 * self.last_round);
+        (rate * self.back.as_secs_f64()) as usize
+    }
+
+    /// How many bytes may be on the way out.
+    fn out_window(&self) -> usize {
         if self.mode == BbrMode::ProbeRTT {
             return (MIN_CWND_PACKETS * self.mss).max(self.bdp_gain(0.5));
         }
-        let mut w =
-            (self.bdp_gain(self.cwnd_gain) as f64 * self.loss_factor()) as usize + 3 * self.mss;
+        let mut w = (self.bdp_gain(self.cwnd_gain) as f64 * self.loss_factor()) as usize;
+        w = w.saturating_add(3 * self.mss);
         if self.bw.get() == 0.0 || (!self.path_sampled && w < self.init_cwnd) {
             w = self.init_cwnd;
         }

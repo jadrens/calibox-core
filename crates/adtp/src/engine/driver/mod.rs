@@ -30,6 +30,7 @@ use crate::wire::{
 };
 
 use super::controller::ModeController;
+use super::datagram::{DatagramQueue, QueuedDatagram};
 use super::liveness::{Liveness, patience};
 use super::opening::Opened;
 use super::pool::{CarrierFactory, spawn_client_rx_loop};
@@ -82,6 +83,7 @@ pub(super) struct ConnInitParams {
     pub(super) stats: Arc<RwLock<ConnectionStats>>,
     pub(super) accept_stream_tx: mpsc::UnboundedSender<AdtpStream>,
     pub(super) datagram_tx: mpsc::Sender<Bytes>,
+    pub(super) datagram_queue: Arc<DatagramQueue>,
     /// `max_streams` this endpoint advertised in its own capabilities.
     pub(super) local_max_streams: u64,
     pub(super) on_close: Option<Box<dyn FnOnce(u32) + Send>>,
@@ -100,6 +102,7 @@ pub(super) struct ConnInitParams {
     pub(super) opened: Option<Opened>,
     /// Opens the early packets of a client, if they are accepted.
     pub(super) early_rx: Option<DirectionKeys>,
+    pub(super) initial_rtt_us: Option<u64>,
 }
 
 pub(super) struct ConnDriver {
@@ -139,7 +142,10 @@ pub(super) struct ConnDriver {
     pub(super) mux: StreamMuxer,
     pub(super) tx_notify: Arc<Notify>,
     pub(super) retransmit_queue: VecDeque<(Frame, u8)>,
-    pub(super) datagram_queue: VecDeque<Bytes>,
+    pub(super) datagram_queue: Arc<DatagramQueue>,
+    pub(super) stream_tx_credit: usize,
+    pub(super) tx_popped_dgrams: Vec<QueuedDatagram>,
+    pub(super) tx_dgram_times: Vec<Instant>,
     pub(super) stats: Arc<RwLock<ConnectionStats>>,
     pub(super) keepalive: Duration,
     pub(super) idle_timeout: Duration,
@@ -177,11 +183,11 @@ impl ConnDriver {
             Some(mut o) => {
                 o.mux
                     .update_peer_windows(p.peer_caps.max_data, p.peer_caps.max_stream_data);
-                let early = (o.sent, o.refused, o.datagrams, o.next_pn);
+                let early = (o.sent, o.refused, o.next_pn);
                 (o.mux, o.tx_notify, Some(early))
             }
             None => {
-                let tx_notify = Arc::new(Notify::new());
+                let tx_notify = Arc::clone(p.datagram_queue.tx_notify());
                 let mux = StreamMuxer::new(
                     p.is_client,
                     p.perf.conn_window as u64,
@@ -263,7 +269,10 @@ impl ConnDriver {
             mux,
             tx_notify,
             retransmit_queue: VecDeque::new(),
-            datagram_queue: VecDeque::new(),
+            datagram_queue: p.datagram_queue,
+            stream_tx_credit: 0,
+            tx_popped_dgrams: Vec::new(),
+            tx_dgram_times: Vec::new(),
             stats: p.stats,
             keepalive: p.keepalive,
             idle_timeout: p.idle_timeout,
@@ -287,7 +296,7 @@ impl ConnDriver {
             batch: Vec::new(),
             batch_wire: Vec::new(),
         };
-        if let Some((sent, refused, datagrams, next_pn)) = opened {
+        if let Some((sent, refused, next_pn)) = opened {
             drv.path.arq.start_at_pn(next_pn);
             for packet in sent {
                 let sent_at = packet.sent_at;
@@ -296,8 +305,8 @@ impl ConnDriver {
             // The SERVER_HELLO shows that the path works.
             drv.path.arq.restart_timers(now);
             drv.requeue_unsent(refused, 0);
-            drv.datagram_queue.extend(datagrams);
         }
+        drv.datagram_queue.start_driver(now, p.initial_rtt_us);
         drv.liveness = p.doubt.map(Liveness::new);
         for f in p.initial_frames_in {
             drv.handle_frame(f, now);
@@ -427,8 +436,27 @@ impl ConnDriver {
         self.path.start_probe(link, challenge, now);
     }
 
+    pub(super) fn sync_datagram_srtt(&self) {
+        let srtt_us = if self.multi() {
+            self.paths()
+                .filter(|p| p.usable() && p.arq.rtt.has_sample())
+                .map(|p| p.arq.rtt.srtt_us)
+                .max()
+        } else {
+            self.path
+                .arq
+                .rtt
+                .has_sample()
+                .then_some(self.path.arq.rtt.srtt_us)
+        };
+        if let Some(us) = srtt_us {
+            self.datagram_queue.set_srtt_us(us);
+        }
+    }
+
     pub(super) fn on_path_response(&mut self, data: [u8; 8], now: Instant) {
         if self.path.on_path_response(data, &self.path_cfg, now) {
+            self.sync_datagram_srtt();
             self.path_switches += 1;
             self.queue_watch.reset(self.path.id, now);
             tracing::debug!(cid = self.cid, path = self.path.id, peer = %self.path.link.peer, "adtp path validated");
@@ -491,6 +519,9 @@ impl ConnDriver {
     }
 
     pub(super) fn owes_stripe_repair(&mut self) -> bool {
+        if !self.mode.is_fec() {
+            return false;
+        }
         let risk = self.stripe_risk();
         match &mut self.path.ctrl {
             ModeController::Fec { stripes_tx, .. } => stripes_tx.owes_repair(risk),
@@ -662,9 +693,13 @@ impl ConnDriver {
     /// their queue; ACK / PING / PADDING are regenerated on demand and can be dropped.
     pub(super) fn requeue_unsent(&mut self, frames: Vec<Frame>, retx_gen: u8) {
         let rgen = if retx_gen > 0 { retx_gen } else { 1 };
+        let now = Instant::now();
         for f in frames.into_iter().rev() {
             match f {
-                Frame::Datagram { data } => self.datagram_queue.push_front(data),
+                Frame::Datagram { data } => {
+                    let queued_at = self.tx_dgram_times.pop().unwrap_or(now);
+                    self.datagram_queue.requeue_front(data, queued_at, now);
+                }
                 Frame::Padding
                 | Frame::Ping
                 | Frame::RetxAck { .. }
@@ -676,6 +711,7 @@ impl ConnDriver {
                 other => self.retransmit_queue.push_front((other, rgen)),
             }
         }
+        self.tx_dgram_times.clear();
     }
 
     pub(super) async fn run(
@@ -728,7 +764,15 @@ impl ConnDriver {
                 Some(new) = self.new_carrier_rx.recv() => self.on_new_carrier(new),
                 maybe_cmd = cmd_rx.recv(), if !cmd_closed => {
                     match maybe_cmd {
-                        Some(cmd) => self.handle_command(cmd),
+                        Some(cmd) => {
+                            self.handle_command(cmd);
+                            while let Ok(more) = cmd_rx.try_recv() {
+                                self.handle_command(more);
+                                if self.closed {
+                                    break;
+                                }
+                            }
+                        }
                         None => cmd_closed = true,
                     }
                 }
@@ -760,6 +804,7 @@ impl ConnDriver {
         if self.trace.is_some() {
             self.maybe_trace(Instant::now(), true);
         }
+        self.datagram_queue.clear();
         self.mux.close_all(self.close_reason);
         self.carrier.notify_close(self.peer_addr);
         if let Some(cb) = self.on_close.take() {
@@ -778,9 +823,6 @@ impl ConnDriver {
                 let s = self.mux.open_stream();
                 self.stats.write().unwrap().active_streams = self.mux.active_stream_count();
                 let _ = reply.send(Ok(s));
-            }
-            ConnCommand::SendDatagram(data) => {
-                self.datagram_queue.push_back(data);
             }
             ConnCommand::SetDial(dial) => {
                 if self.mode.is_fec() {
@@ -918,6 +960,7 @@ impl ConnDriver {
             self.closed = true;
             return;
         }
+        self.datagram_queue.purge_expired(now);
         let validated = self.paths().filter(|p| p.validated);
         let patience = validated.map(|p| patience(&p.arq.rtt)).max();
         if let (Some(live), Some(patience)) = (&mut self.liveness, patience)
@@ -1218,7 +1261,7 @@ impl ConnDriver {
                 _ => 16,
             })
             .sum();
-        let dgram_bytes: usize = self.datagram_queue.iter().map(Bytes::len).sum();
+        let dgram_bytes = self.datagram_queue.queued_bytes();
         let repair_bytes: usize = path.pending_repairs.iter().map(|r| r.payload.len()).sum();
         let tx_queue_bytes = mux_snap
             .stream_queued_bytes
@@ -1369,6 +1412,10 @@ mod tests {
     ) {
         let (accept_stream_tx, accept_stream_rx) = mpsc::unbounded_channel();
         let (datagram_tx, datagram_rx) = mpsc::channel(16);
+        let datagram_queue = Arc::new(DatagramQueue::new(
+            AdtpPerf::default().conn_window,
+            Arc::new(Notify::new()),
+        ));
         let stats = Arc::new(RwLock::new(ConnectionStats::default()));
         let mut cfg = ClientConfig::default();
         cfg.mode = mode;
@@ -1394,6 +1441,7 @@ mod tests {
             stats,
             accept_stream_tx,
             datagram_tx,
+            datagram_queue,
             local_max_streams: 64,
             on_close: None,
             path_cache: Some(cache),
@@ -1408,6 +1456,7 @@ mod tests {
             doubt: None,
             opened: None,
             early_rx: None,
+            initial_rtt_us: None,
         });
         (drv, accept_stream_rx, datagram_rx)
     }
@@ -1558,6 +1607,139 @@ mod tests {
         let received = now + Duration::from_millis(37);
         assert!(drv.path.on_path_response([7; 8], &drv.path_cfg, received));
         assert_eq!(drv.path.arq.rtt.srtt_us, 37_000);
+    }
+
+    #[tokio::test]
+    async fn a_replacement_route_keeps_its_stripes() {
+        use tokio::io::AsyncWriteExt;
+
+        let cache = Arc::new(PathProfileCache::default());
+        let (mut drv, _, _) =
+            make_driver("198.51.100.33:443".parse().unwrap(), cache, AdtpMode::Fec);
+        let budget = drv.max_frame_budget();
+        let now = Instant::now();
+
+        let mut stream = drv.mux.open_stream();
+        stream.write_all(b"first").await.unwrap();
+        let first = drv.plan_next_tx_packet(0, budget, None, now).unwrap();
+        assert_eq!(first.packet.stripe, Some(0));
+        drv.record_sent(
+            first.packet,
+            first.has_data_frame,
+            first.has_new_data,
+            u64::MAX,
+        );
+        if let ModeController::Fec { stripes_tx, .. } = &mut drv.path.ctrl {
+            stripes_tx.close();
+        }
+        drv.handle_frame(
+            Frame::FecAck {
+                largest_acked: 1,
+                ack_delay_us: 0,
+                recv_ranges: vec![(1, 1)],
+                fec_ranges: Vec::new(),
+                stripes: crate::stripe::StripeReport {
+                    complete_before: 1,
+                    ..Default::default()
+                },
+            },
+            now + Duration::from_millis(10),
+        );
+        stream.write_all(b"second").await.unwrap();
+        let second = drv
+            .plan_next_tx_packet(0, budget, None, now + Duration::from_millis(20))
+            .unwrap();
+        assert_eq!(second.packet.stripe, Some(1));
+        drv.record_sent(
+            second.packet,
+            second.has_data_frame,
+            second.has_new_data,
+            u64::MAX,
+        );
+
+        let mut piece = Vec::new();
+        Frame::Stream {
+            stream_id: 3,
+            offset: 0,
+            fin: false,
+            data: Bytes::from_static(b"peer"),
+        }
+        .encode(&mut piece);
+        drv.path.ack_rx.on_physical_recv(1, true, false, now);
+        drv.handle_frame(
+            Frame::Stripe {
+                stripe: 0,
+                index: 0,
+                length_before: 0,
+                data: Bytes::from(piece.clone()),
+            },
+            now,
+        );
+        drv.handle_frame(
+            Frame::Stripe {
+                stripe: 1,
+                index: 0,
+                length_before: 1,
+                data: Bytes::from(piece),
+            },
+            now,
+        );
+
+        let stalled_at = now + Duration::from_millis(100);
+        drv.path.set_stalled(stalled_at);
+        for pkt in drv.path.arq.abandon_in_flight(stalled_at) {
+            drv.recover_lost(pkt.frames, pkt.retx_gen.saturating_add(1));
+        }
+        drv.give_up_stripes();
+        drv.retransmit_queue.clear();
+
+        let mut next = drv.path.link.clone();
+        next.peer.set_port(8443);
+        drv.path.start_probe(next, [9; 8], stalled_at);
+        let switched_at = stalled_at + Duration::from_millis(25);
+        assert!(
+            drv.path
+                .on_path_response([9; 8], &drv.path_cfg, switched_at)
+        );
+
+        stream.write_all(b"third").await.unwrap();
+        let third = drv
+            .plan_next_tx_packet(0, budget, None, switched_at)
+            .unwrap();
+        assert_eq!(third.packet.stripe, Some(2));
+        drv.record_sent(
+            third.packet,
+            third.has_data_frame,
+            third.has_new_data,
+            u64::MAX,
+        );
+        drv.handle_frame(
+            Frame::FecAck {
+                largest_acked: 3,
+                ack_delay_us: 0,
+                recv_ranges: vec![(3, 1)],
+                fec_ranges: Vec::new(),
+                stripes: crate::stripe::StripeReport {
+                    complete_before: 1,
+                    ..Default::default()
+                },
+            },
+            switched_at + Duration::from_millis(25),
+        );
+        assert!(
+            drv.path
+                .ctrl_queue
+                .iter()
+                .any(|f| matches!(f, Frame::StripeSkip { before: 2 }))
+        );
+
+        drv.path
+            .ack_rx
+            .on_physical_recv(2, true, false, switched_at);
+        let Some(Frame::FecAck { stripes, .. }) = drv.build_ack_frame(switched_at) else {
+            panic!("expected FecAck");
+        };
+        assert_eq!(stripes.complete_before, 1);
     }
 
     #[tokio::test]
@@ -1731,7 +1913,7 @@ mod tests {
         );
         drv.path.link.carrier = carrier.clone();
         let room = drv.max_frame_budget();
-        drv.handle_command(ConnCommand::SendDatagram(Bytes::from(vec![42; room - 3])));
+        drv.datagram_queue.push(Bytes::from(vec![42; room - 3]));
         drv.flush_tx().await;
         let packets = carrier.wire_packets.lock().unwrap();
         let mtu = usize::from(drv.path.current_mtu);

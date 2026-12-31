@@ -236,7 +236,7 @@ impl ParsedClientHello {
         Some((x25519, kem_key, ech_payload.to_vec(), self.server_name()))
     }
 
-    fn marshal(&self) -> Vec<u8> {
+    pub(crate) fn marshal(&self) -> Vec<u8> {
         let mut body = Vec::with_capacity(2048);
         body.extend_from_slice(&self.version.to_be_bytes());
         body.extend_from_slice(&self.random);
@@ -949,7 +949,7 @@ impl ParsedServerHello {
         Some((kem_cipher, x25519))
     }
 
-    fn marshal(&self) -> Vec<u8> {
+    pub(crate) fn marshal(&self) -> Vec<u8> {
         let mut body = Vec::with_capacity(1200);
         body.extend_from_slice(&LEGACY_VERSION.to_be_bytes());
         body.extend_from_slice(&self.random);

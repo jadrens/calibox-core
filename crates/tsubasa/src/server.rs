@@ -31,8 +31,9 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::crypto::{
-    CAP_312, CAP_ANY_CUT, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, CAP_TWO_KEYS, DATA_OVERHEAD,
-    HANDSHAKE_MIN_LEN, MAX_PATHS, Psk, ReplayCache, Session, is_handshake_init, peek_session_id,
+    CAP_312, CAP_ANY_CUT, CAP_BRIEF, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, CAP_TWO_KEYS,
+    DATA_OVERHEAD, HANDSHAKE_MIN_LEN, MAX_PATHS, Psk, ReplayCache, Session, is_handshake_init,
+    peek_session_id,
 };
 use crate::faketcp::{DoubtHandler, GiveFn, ServerListener, canonical_addr, canonical_ip};
 use crate::link::{
@@ -40,9 +41,9 @@ use crate::link::{
     WireShaper, make_rate_reserve, parse_host_port,
 };
 use crate::mimic::{
-    MimicAcceptor, MimicError, MimicOutcome, ProbeRelay, RECORD_OVERHEAD, RecordShaper,
-    SegAcceptor, SegFrom, SegVerdict, Shape, ShortHeader, clienthello::asked_name,
-    peek_initial_sni,
+    DEFAULT_DATAGRAM_SIZE, MimicAcceptor, MimicError, MimicOutcome, PROBE_MAX_FLOWS, ProbeRelay,
+    RECORD_OVERHEAD, RecordShaper, SegAcceptor, SegFrom, SegVerdict, Shape, ShortHeader,
+    clienthello::asked_name, peek_initial_sni,
 };
 use crate::mtu;
 use crate::obfs::{Mode as ObfsMode, OVERHEAD as OBFS_OVERHEAD, Obfuscator};
@@ -112,10 +113,6 @@ fn is_joined_shaper(shaper: &WireShaper) -> bool {
     }
 }
 
-fn joined_for_session(shaper: &WireShaper, sess: &Session) -> bool {
-    is_joined_shaper(shaper) && sess.peer_announced(CAP_312)
-}
-
 pub fn is_public_internet_ip(ip: IpAddr) -> bool {
     match canonical_ip(ip) {
         IpAddr::V4(v4) => {
@@ -154,6 +151,11 @@ pub fn is_public_internet_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// How long what went by a session was not answered for it to be taken as lost once the
+/// client goes on by another.
+const SILENT_LEAST: Duration = Duration::from_millis(500);
+const SILENT_MOST: Duration = Duration::from_millis(3500);
+
 const RESOLVED_SITE_TTL: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy)]
@@ -180,17 +182,6 @@ fn select_public_target_addr(
         }
     }
     best
-}
-
-fn select_configured_look_site(
-    site: &str,
-    resolved: impl IntoIterator<Item = SocketAddr>,
-) -> Option<SocketAddr> {
-    let (host, port) = crate::link::parse_host_port(site).ok()?;
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(SocketAddr::new(canonical_ip(ip), port));
-    }
-    select_public_target_addr(resolved, port)
 }
 
 async fn resolve_configured_look_site(site: &str) -> Option<SocketAddr> {
@@ -227,6 +218,8 @@ struct VisitorRelay {
     learned_sites: RwLock<VecDeque<String>>,
     resolved_cache: RwLock<HashMap<String, CachedSite>>,
     probe_relays: RwLock<HashMap<SocketAddr, Arc<ProbeRelay>>>,
+    /// Places for the flows of strangers, to all sites together.
+    probe_slots: Arc<Semaphore>,
     cache_ttl: Duration,
     visits: Arc<Semaphore>,
     idle_timeout: Duration,
@@ -375,14 +368,17 @@ impl VisitorRelay {
         cache_ttl: Duration,
     ) -> Self {
         let mut probe_relays = HashMap::new();
+        let probe_slots = Arc::new(Semaphore::new(PROBE_MAX_FLOWS));
         if let Some(addr) = explicit_site {
-            probe_relays.insert(addr, Arc::new(ProbeRelay::new(addr)));
+            let relay = ProbeRelay::with_slots(addr, Arc::clone(&probe_slots));
+            probe_relays.insert(addr, Arc::new(relay));
         }
         Self {
             explicit_site,
             learned_sites: RwLock::new(VecDeque::new()),
             resolved_cache: RwLock::new(HashMap::new()),
             probe_relays: RwLock::new(probe_relays),
+            probe_slots,
             cache_ttl,
             visits: Arc::new(Semaphore::new(MAX_VISITS)),
             idle_timeout,
@@ -429,7 +425,7 @@ impl VisitorRelay {
                 .collect();
             map.retain(|k, _| live_addrs.contains(k));
         }
-        let created = Arc::new(ProbeRelay::new(addr));
+        let created = Arc::new(ProbeRelay::with_slots(addr, Arc::clone(&self.probe_slots)));
         map.insert(addr, Arc::clone(&created));
         created
     }
@@ -1198,7 +1194,7 @@ async fn run(
         .unwrap_or(DEFAULT_IDLE_TIMEOUT);
     let session_idle = idle_timeout.max(MIN_SESSION_IDLE);
 
-    let mut base_caps = CAP_STREAM | CAP_TWO_KEYS | CAP_ANY_CUT;
+    let mut base_caps = CAP_STREAM | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
     if config.allow_udp {
         base_caps |= CAP_DATAGRAM;
     }
@@ -1437,7 +1433,8 @@ async fn carry_recv_loop(
     let replay_cache = ReplayCache::new();
     let sessions: Arc<RwLock<HashMap<u32, Arc<CarrySession>>>> =
         Arc::new(RwLock::new(HashMap::new()));
-    let mut carry_caps = CAP_CARRY | CAP_STREAM | CAP_DATAGRAM | CAP_TWO_KEYS | CAP_ANY_CUT;
+    let mut carry_caps =
+        CAP_CARRY | CAP_STREAM | CAP_DATAGRAM | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
     if state.config.pq || state.config.look == LookMode::Quic {
         carry_caps |= CAP_PQ;
     }
@@ -1665,9 +1662,8 @@ async fn carry_recv_loop(
     }
 }
 
-fn session_allows_joined_faketcp(shaper: &WireShaper, sess: &crate::crypto::Session) -> bool {
-    (matches!(shaper, WireShaper::TlsRecord(_)) || is_joined_shaper(shaper))
-        && sess.peer_announced(crate::crypto::CAP_312)
+fn session_allows_joined_faketcp(shaper: &WireShaper, sess: &Session) -> bool {
+    is_joined_shaper(shaper) && sess.peer_announced(CAP_312)
 }
 
 /// Auto-detects existing session packets or plain/obfs handshakes across all configured users.
@@ -2063,6 +2059,9 @@ fn register_session(
         let ticket_pad = LOOK_TICKET_MIN + ((OsRng.next_u32() as usize) % LOOK_TICKET_SPAN);
         link.set_pad_words(ticket_pad);
     }
+    if state.config.look == LookMode::Quic {
+        link.grows_from(DEFAULT_DATAGRAM_SIZE);
+    }
     if state.declared_ports.len() > 1 {
         link.declare_ports(&state.declared_ports);
     }
@@ -2113,7 +2112,10 @@ fn handle_outcome(
     if outcome.newest {
         let idx = (outcome.path as usize).min(MAX_PATHS - 1);
         ss.link.set_path_shaper(outcome.path, path_shaper);
-        *ss.path_replies[idx].write() = Some(reply.clone());
+        let before = ss.path_replies[idx].write().replace(reply.clone());
+        if before.map(|r| r.peer_addr()) != Some(reply.peer_addr()) {
+            ss.link.flow_begins(outcome.path);
+        }
         *ss.default_reply.write() = reply;
     }
 
@@ -2163,16 +2165,20 @@ fn handle_outcome(
             let existing = state.stream_conns.read().get(&key).cloned();
             let st = match existing {
                 Some(st) if !st.conn.is_closed() => {
-                    let switched = {
+                    let before = {
                         let mut cur = st.cur.write();
-                        if !Arc::ptr_eq(&*cur, ss) {
-                            *cur = Arc::clone(ss);
-                            true
-                        } else {
-                            false
-                        }
+                        (!Arc::ptr_eq(&*cur, ss))
+                            .then(|| std::mem::replace(&mut *cur, Arc::clone(ss)))
                     };
-                    if switched {
+                    if let Some(before) = before {
+                        // Where the client went on by another session as this one fell
+                        // silent, what went by it does not arrive.
+                        let path = before.link.active_path();
+                        let patience = (before.link.path_estimator(path).view().srtt * 3)
+                            .clamp(SILENT_LEAST, SILENT_MOST);
+                        if before.link.path_silent(path, now, patience) {
+                            st.conn.astray();
+                        }
                         let wake_conn = Arc::downgrade(&st.conn);
                         ss.link.on_report(Arc::new(move || {
                             if let Some(c) = wake_conn.upgrade() {
@@ -2549,8 +2555,8 @@ mod tests {
         let _ = site_hold.await;
     }
 
-    #[test]
-    fn look_site_domain_ssrf_ipv6_ranges_and_cache_ttl() {
+    #[tokio::test]
+    async fn look_site_domain_ssrf_ipv6_ranges_and_cache_ttl() {
         // 1. IPv6 public check excludes 2002::/16, 2001::/23, and 3fff::/20 while keeping real GUA.
         assert!(!is_public_internet_ip("2002:7f00:1::1".parse().unwrap()));
         assert!(!is_public_internet_ip("2002:c000:201::1".parse().unwrap()));
@@ -2571,32 +2577,32 @@ mod tests {
 
         // 2. Domain `look-site` must resolve to a public IP; explicit IP literals (incl. 127.0.0.1) remain allowed.
         assert_eq!(
-            select_configured_look_site(
-                "cover.example.org:8443",
+            select_public_target_addr(
                 [
                     "127.0.0.1:8443".parse().unwrap(),
                     "10.0.0.8:8443".parse().unwrap(),
                     "[2002:7f00:1::1]:8443".parse().unwrap(),
                 ],
+                8443
             ),
             None
         );
         assert_eq!(
-            select_configured_look_site(
-                "cover.example.org:8443",
+            select_public_target_addr(
                 [
                     "127.0.0.1:8443".parse().unwrap(),
                     "93.184.216.34:8443".parse().unwrap(),
                 ],
+                8443
             ),
             Some("93.184.216.34:8443".parse().unwrap())
         );
         assert_eq!(
-            select_configured_look_site("127.0.0.1:8443", []),
+            resolve_configured_look_site("127.0.0.1:8443").await,
             Some("127.0.0.1:8443".parse().unwrap())
         );
         assert_eq!(
-            select_configured_look_site("[::1]:8443", []),
+            resolve_configured_look_site("[::1]:8443").await,
             Some("[::1]:8443".parse().unwrap())
         );
 

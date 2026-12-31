@@ -222,11 +222,11 @@ TCP 套接字的 `SO_SNDBUF`．取值为 `0` 或 `4–16384` KiB．`0` 表示由
 
 **`udp-recv-buffer-kb`**: `integer`
 
-UDP 套接字的 `SO_RCVBUF`．取值为 `0` 或 `16–32768` KiB，`0` 表示使用内核默认值．默认为 `profile`．
+UDP 套接字的 `SO_RCVBUF`．取值为 `0` 或 `16–32768` KiB，`0` 表示使用内核默认值．默认为 `profile`．未设置时，承载整条隧道的套接字（例如 Hysteria2、TUIC、Tsubasa 和 ADTP）至少使用协议要求的大小，通常为 7 MiB．
 
 **`udp-send-buffer-kb`**: `integer`
 
-UDP 套接字的 `SO_SNDBUF`．取值为 `0` 或 `16–32768` KiB，`0` 表示使用内核默认值．默认为 `profile`．
+UDP 套接字的 `SO_SNDBUF`．取值为 `0` 或 `16–32768` KiB，`0` 表示使用内核默认值．默认为 `profile`．未设置时，承载整条隧道的套接字（例如 Hysteria2、TUIC、Tsubasa 和 ADTP）至少使用协议要求的大小，通常为 7 MiB．
 
 ### UDP 会话与 FullCone NAT
 
