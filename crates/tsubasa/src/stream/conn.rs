@@ -22,7 +22,7 @@ use super::stream::{
 };
 use super::stripe::{
     BULK, LossShare, MARK_DELAY, MAX_RECV_SETS, MAX_STRIPE_SPAN, Odds, REPAIR_HEADER, REPORT_MOST,
-    REPORT_REPEAT, RecvRepair, RecvSet, RecvStore, STRIPE_MAX, STRIPE_MIN, STRIPE_QUIET, SURE,
+    REPORT_REPEAT, Rebuild, RecvSet, RecvStore, STRIPE_MAX, STRIPE_MIN, STRIPE_QUIET, SURE,
     SentFrame, Stripe, StripeMember,
 };
 use super::tally::{Arrivals, FarState, HeldStripe, MAX_STRIPES_NAMED, Tally, append_tally};
@@ -30,7 +30,7 @@ use super::wire::{
     F_ACK_FREQ, F_DATAGRAM, F_GONE, F_MAX_DATA, F_MEMBER, F_OPEN, F_PING, F_REPAIR, F_RESET,
     F_STREAM, F_TALLY, F_WINDOWS, Frame, MEMBER_ROOM, STREAM_FRAME_OVERHEAD, append_ack_freq,
     append_datagram, append_max_data, append_member, append_open, append_repair,
-    append_report_part, append_reset, append_stream_header, append_windows, is_report, own_part,
+    append_report_part, append_reset, append_stream_header, append_windows, is_report,
     parse_packet, put_uv, uv_len,
 };
 
@@ -42,6 +42,8 @@ pub type ReserveFn = Arc<dyn Fn(usize) -> Instant + Send + Sync>;
 
 const ACK_EVERY: usize = 8;
 const IN_TURN: usize = 64;
+/// Buffers that wait in the inbox for packets to come.
+const INBOX_SPARE: usize = 2 * IN_TURN;
 const MAX_PTO_PROBES: usize = 2;
 const RESET_STOPPED: u8 = 4;
 const MAX_SHORT_BURST: usize = 256 << 10;
@@ -52,6 +54,9 @@ const DEFAULT_SEND_BUFFER: usize = 8 << 20;
 /// The least of the send buffer that a stream with something to send may use.
 const LEAST_SEND_SHARE: usize = 32 << 10;
 const KEPT_GONE: usize = 1024;
+/// A stripe that takes more bytes of field arithmetic than this to rebuild (a millisecond of a small
+/// processor) is rebuilt beside the driver.
+const REBUILD_ASIDE: usize = 1 << 20;
 const DEFAULT_MAX_ACK_DELAY: Duration = Duration::from_millis(5);
 const DEFAULT_MAX_STREAMS: usize = 1024;
 const ACCEPT_QUEUE_CAP: usize = 64;
@@ -64,6 +69,8 @@ pub struct Config {
     pub path: PathFn,
     pub reporting: Option<ReportingFn>,
     pub max_packet: MaxPacketFn,
+    /// The receive window that a stream begins with. If zero, a quarter of `conn_window`, and it
+    /// grows to a half for a reader that keeps up.
     pub stream_window: u64,
     pub conn_window: u64,
     pub send_buffer: usize,
@@ -163,6 +170,8 @@ struct SharedState {
 struct Inbox {
     q: VecDeque<Vec<u8>>,
     bytes: u64,
+    /// Buffers for the next to come.
+    spare: Vec<Vec<u8>>,
 }
 
 impl Inbox {
@@ -170,6 +179,7 @@ impl Inbox {
         Self {
             q: VecDeque::new(),
             bytes: 0,
+            spare: Vec::new(),
         }
     }
 
@@ -178,8 +188,20 @@ impl Inbox {
             return false;
         }
         self.bytes += p.len() as u64;
-        self.q.push_back(p.to_vec());
+        let mut b = self.spare.pop().unwrap_or_default();
+        b.clear();
+        b.extend_from_slice(p);
+        self.q.push_back(b);
         self.q.len() == 1
+    }
+
+    /// Fills up the buffers for what comes next.
+    fn supply(&mut self, from: &mut Vec<Vec<u8>>) {
+        while self.spare.len() < INBOX_SPARE
+            && let Some(b) = from.pop()
+        {
+            self.spare.push(b);
+        }
     }
 
     fn take_up_to(&mut self, out: &mut Vec<Vec<u8>>, max_n: usize) -> bool {
@@ -213,9 +235,12 @@ struct SentPacket {
 /// Multiplexed stripe-based reliable stream connection backed by a Tokio driver task.
 pub struct StreamConn {
     cfg: Config,
+    stream_top: u64,
     shared: Mutex<SharedState>,
     inbox: Mutex<Inbox>,
     inbox_notify: Notify,
+    /// Stripes rebuilt beside the driver, for it to take.
+    rebuilt: Mutex<Vec<Rebuild>>,
     wake_notify: Notify,
     ping_flag: AtomicBool,
     /// What is on its way will not arrive (`astray`).
@@ -231,12 +256,19 @@ pub struct StreamConn {
 impl StreamConn {
     /// Creates a new [`StreamConn`] and spawns its background Tokio driver task.
     pub fn new(mut cfg: Config) -> Arc<Self> {
+        let grows = cfg.stream_window == 0;
         cfg.apply_defaults();
+        let stream_top = if grows {
+            cfg.conn_window / 2
+        } else {
+            cfg.stream_window
+        };
         let next_id = if cfg.client { 1 } else { 2 };
         let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE_CAP);
 
         let conn = Arc::new(Self {
             cfg,
+            stream_top,
             shared: Mutex::new(SharedState {
                 streams: HashMap::new(),
                 next_id,
@@ -251,6 +283,7 @@ impl StreamConn {
             }),
             inbox: Mutex::new(Inbox::new()),
             inbox_notify: Notify::new(),
+            rebuilt: Mutex::new(Vec::new()),
             wake_notify: Notify::new(),
             ping_flag: AtomicBool::new(false),
             astray_flag: AtomicBool::new(false),
@@ -298,6 +331,7 @@ impl StreamConn {
                 addr.clone(),
                 DEFAULT_STREAM_WINDOW,
                 self.cfg.stream_window,
+                self.stream_top,
                 self.cfg.conn_window,
                 self.cfg.send_buffer,
             ));
@@ -499,6 +533,10 @@ struct Driver {
     // Receiver stripes & account
     store: RecvStore,
     sets: Vec<RecvSet>,
+    /// How many are being rebuilt beside the driver, and the stripes that wait for their turn.
+    rebuilding: usize,
+    rebuilds_at_once: usize,
+    to_rebuild: VecDeque<u64>,
     arr: Arrivals,
     far: FarState,
     tell_whole: usize,
@@ -526,7 +564,11 @@ async fn run_driver(conn: Arc<StreamConn>) {
                 driver.turns[0] += 1;
                 let now = Instant::now();
                 inbox_batch.clear();
-                let more = conn.inbox.lock().take_up_to(&mut inbox_batch, IN_TURN);
+                let more = {
+                    let mut inbox = conn.inbox.lock();
+                    inbox.supply(&mut driver.spare);
+                    inbox.take_up_to(&mut inbox_batch, IN_TURN)
+                };
                 if more {
                     conn.inbox_notify.notify_one();
                 }
@@ -556,6 +598,7 @@ async fn run_driver(conn: Arc<StreamConn>) {
             driver.ping_due = true;
         }
         let now = Instant::now();
+        driver.take_rebuilt(now);
         driver.look();
         if conn.astray_flag.swap(false, Ordering::AcqRel) {
             driver.flight_gone(now);
@@ -670,6 +713,10 @@ impl Driver {
             stripe_packets: 0,
             store: RecvStore::new(),
             sets: Vec::new(),
+            rebuilding: 0,
+            rebuilds_at_once: std::thread::available_parallelism()
+                .map_or(1, |n| (n.get() / 2).clamp(1, 3)),
+            to_rebuild: VecDeque::new(),
             arr: Arrivals::new(),
             far: FarState::default(),
             tell_whole: 0,
@@ -1270,7 +1317,7 @@ impl Driver {
                 first: set.first,
                 whole: set.whole,
                 packets: set.got,
-                repairs: set.repairs.len(),
+                repairs: set.repairs.len() + set.lent,
             });
         }
         append_tally(b, &t);
@@ -1525,11 +1572,14 @@ impl Driver {
             set.k = k;
             set.e = f.data.len();
         }
-        if set.span != span || set.k != k || f.data.len() != set.e || set.repairs.len() >= 2 * k + 8
+        if set.span != span
+            || set.k != k
+            || f.data.len() != set.e
+            || set.repairs.len() + set.lent >= 2 * k + 8
         {
             return;
         }
-        set.repairs.push(RecvRepair {
+        set.repairs.push(Repair {
             seed: f.seed,
             coded: f.data.to_vec(),
         });
@@ -1546,86 +1596,135 @@ impl Driver {
         let Ok(set_idx) = self.find_set(first) else {
             return;
         };
-        let (set_first, set_span, set_k, set_e, set_got, set_whole, n_rep) = {
-            let s = &self.sets[set_idx];
-            (s.first, s.span, s.k, s.e, s.got, s.whole, s.repairs.len())
-        };
-        if set_k == 0 || set_whole {
+        let set = &self.sets[set_idx];
+        if set.k == 0 || set.whole || set.lent > 0 {
             return;
         }
-        let est_missing = set_k.saturating_sub(set_got);
+        let (k, e, last) = (set.k, set.e, set.first.saturating_add(set.span));
+        let n_rep = set.repairs.len();
+        let est_missing = k.saturating_sub(set.got);
         if est_missing > 0 && n_rep < 2 * est_missing {
             return;
         }
 
-        // Gather owned packet references (disjoint from self.sets mutation).
-        let mut have: Vec<Option<&[u8]>> = vec![None; set_k];
-        let mut missing = set_k;
-        for pn in set_first..=set_first.saturating_add(set_span) {
+        let mut here: Vec<Option<u64>> = vec![None; k];
+        let mut missing = k;
+        for pn in first..=last {
             if let Some(sl) = self.store.slot(pn)
                 && sl.got
-                && sl.first == set_first
-                && sl.index < set_k
-                && have[sl.index].is_none()
+                && sl.first == first
+                && sl.index < k
+                && here[sl.index].is_none()
             {
-                let Some(raw) = sl.b.as_deref() else {
+                if sl.b.is_none() {
                     return; // here but buffer not retained
-                };
-                have[sl.index] = Some(own_part(raw));
+                }
+                here[sl.index] = Some(pn);
                 missing -= 1;
             }
         }
 
         if missing == 0 {
             self.repairs_over += n_rep as u64;
-            self.set_whole(set_first);
+            self.set_whole(first);
             return;
         }
         if n_rep < 2 * missing {
             return;
         }
 
-        let mut halves: Vec<Option<&[u8]>> = vec![None; 2 * set_k];
-        for (i, slot) in have.iter().enumerate() {
-            if let Some(b) = slot {
-                let h = b.len().div_ceil(2);
-                halves[2 * i] = Some(&b[..h]);
-                halves[2 * i + 1] = Some(&b[h..]);
+        let aside = 4 * missing * k * e > REBUILD_ASIDE;
+        if aside && self.rebuilding >= self.rebuilds_at_once {
+            if !self.to_rebuild.contains(&first) {
+                self.to_rebuild.push_back(first);
             }
-        }
-        let reps: Vec<Repair> = self.sets[set_idx]
-            .repairs
-            .iter()
-            .map(|r| Repair {
-                seed: r.seed,
-                coded: r.coded.clone(),
-            })
-            .collect();
-        let Some(recovered) = fec::rebuild(&halves, &reps, set_e) else {
             return;
+        }
+        let mut have = Vec::with_capacity(k - missing);
+        for (i, pn) in here.into_iter().enumerate() {
+            if let Some(pn) = pn
+                && let Some(b) = self.store.lend(pn)
+            {
+                have.push((pn, i, b));
+            }
+        }
+        let set = &mut self.sets[set_idx];
+        set.lent = n_rep;
+        let mut job = Rebuild {
+            first,
+            k,
+            e,
+            have,
+            repairs: std::mem::take(&mut set.repairs),
+            rebuilt: None,
         };
-        let mut sym_map: Vec<Option<Vec<u8>>> = vec![None; 2 * set_k];
-        for (sym_idx, data) in recovered {
-            if sym_idx < sym_map.len() {
-                sym_map[sym_idx] = Some(data);
-            }
+        if !aside {
+            job.run();
+            self.on_rebuild(job, now);
+            return;
         }
-        let mut rebuilt = Vec::with_capacity(missing);
-        for (i, slot) in have.iter().enumerate() {
-            if slot.is_none() {
-                let lo = sym_map[2 * i].take().unwrap_or_default();
-                let hi = sym_map[2 * i + 1].take().unwrap_or_default();
-                let mut pkt = Vec::with_capacity(lo.len() + hi.len());
-                pkt.extend_from_slice(&lo);
-                pkt.extend_from_slice(&hi);
-                rebuilt.push(pkt);
-            }
-        }
+        // It takes up to a tenth of a second. The driver would stand still for it, and so would
+        // what waits for the same thread: nobody reads the socket then, which costs more packets
+        // than are rebuilt.
+        self.rebuilding += 1;
+        let conn = Arc::clone(&self.conn);
+        tokio::task::spawn_blocking(move || {
+            job.run();
+            conn.rebuilt.lock().push(job);
+            conn.wake();
+        });
+    }
 
-        self.repairs_over += (n_rep - 2 * missing) as u64;
-        self.set_whole(set_first);
-        for b in rebuilt {
-            self.on_rebuilt(&b, now);
+    fn take_rebuilt(&mut self, now: Instant) {
+        if self.rebuilding == 0 {
+            return;
+        }
+        let jobs = std::mem::take(&mut *self.conn.rebuilt.lock());
+        self.rebuilding -= jobs.len();
+        for job in jobs {
+            self.on_rebuild(job, now);
+        }
+        while self.rebuilding < self.rebuilds_at_once
+            && let Some(first) = self.to_rebuild.pop_front()
+        {
+            self.set_try(first, now);
+        }
+    }
+
+    /// Takes what became of a rebuild. Its stripe may be forgotten by now.
+    fn on_rebuild(&mut self, job: Rebuild, now: Instant) {
+        let missing = job.missing();
+        let set_idx = self.find_set(job.first);
+        if let Ok(i) = set_idx {
+            self.sets[i].lent = 0;
+        }
+        if let Some(packets) = job.rebuilt {
+            for (_, _, b) in job.have {
+                self.put_spare(b);
+            }
+            if set_idx.is_ok() {
+                self.repairs_over += (job.repairs.len() - 2 * missing) as u64;
+                self.set_whole(job.first);
+            }
+            for b in packets {
+                self.on_rebuilt(&b, now);
+            }
+            return;
+        }
+        // The repairs were not all independent: those to come may complete them.
+        for (pn, _, b) in job.have {
+            if let Some(b) = self.store.give_back(pn, b) {
+                self.put_spare(b);
+            }
+        }
+        if let Ok(i) = set_idx {
+            let set = &mut self.sets[i];
+            let more = !set.repairs.is_empty();
+            let later = std::mem::replace(&mut set.repairs, job.repairs);
+            set.repairs.extend(later);
+            if more {
+                self.set_try(job.first, now);
+            }
         }
     }
 
@@ -1775,17 +1874,17 @@ impl Driver {
             return p_opt;
         }
 
-        // Parse frames from retained slot buffer or returned p_opt.
-        let slice_ref: Option<&[u8]> = if kept_buf {
-            self.store.slot(pn).and_then(|sl| sl.b.as_deref())
-        } else {
-            p_opt.as_deref()
-        };
-        if let Some(raw) = slice_ref {
-            let owned_frames = parse_owned_body(raw, nr);
-            for f in &owned_frames {
-                self.on_owned_frame(f, now);
-            }
+        // The frames refer to the packet's bytes: out of the store, if those are kept there.
+        let kept = if kept_buf { self.store.lend(pn) } else { None };
+        if let Some(raw) = kept.as_deref().or(p_opt.as_deref())
+            && let Ok(parsed) = parse_packet(raw)
+        {
+            self.on_frames(&parsed.frames[nr..], now);
+        }
+        if let Some(b) = kept
+            && let Some(b) = self.store.give_back(pn, b)
+        {
+            self.put_spare(b);
         }
         if is_member && !self.sets.is_empty() {
             self.sets_on_data(of, now);
@@ -1913,22 +2012,6 @@ impl Driver {
         }
     }
 
-    fn on_owned_frame(&mut self, f: &OwnedFrame, now: Instant) {
-        let frame = Frame {
-            typ: f.typ,
-            id: f.id,
-            off: f.off,
-            fin: f.fin,
-            data: &f.data,
-            max: f.max,
-            code: f.code,
-            addr: &f.addr,
-            seed: f.seed,
-            tally: f.tally.clone(),
-        };
-        self.on_frames(&[frame], now);
-    }
-
     fn get_stream(&self, id: u64) -> Option<Arc<StreamInner>> {
         self.conn.shared.lock().streams.get(&id).cloned()
     }
@@ -1959,6 +2042,7 @@ impl Driver {
             String::new(),
             self.peer_window,
             self.conn.cfg.stream_window,
+            self.conn.stream_top,
             self.conn.cfg.conn_window,
             self.conn.cfg.send_buffer,
         ));
@@ -2868,44 +2952,21 @@ fn is_stripe_member(frames: &[SentFrame]) -> (bool, bool) {
     (is_mem, must)
 }
 
-struct OwnedFrame {
-    typ: u8,
-    id: u64,
-    off: u64,
-    fin: bool,
-    data: Vec<u8>,
-    max: u64,
-    code: u8,
-    addr: String,
-    seed: u32,
-    tally: Option<Tally>,
-}
-
-fn parse_owned_body(raw: &[u8], skip_reports: usize) -> Vec<OwnedFrame> {
-    let Ok(parsed) = parse_packet(raw) else {
-        return Vec::new();
-    };
-    parsed.frames[skip_reports..]
-        .iter()
-        .map(|f| OwnedFrame {
-            typ: f.typ,
-            id: f.id,
-            off: f.off,
-            fin: f.fin,
-            data: f.data.to_vec(),
-            max: f.max,
-            code: f.code,
-            addr: f.addr.to_owned(),
-            seed: f.seed,
-            tally: f.tally.clone(),
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::stream::wire::{append_reset, append_stream, put_uv};
+
+    #[test]
+    fn the_inbox_takes_used_buffers() {
+        let mut inbox = Inbox::new();
+        inbox.supply(&mut vec![b"what was in it before".to_vec()]);
+        assert!(inbox.put(b"new", 100));
+        let mut out = Vec::new();
+        assert!(!inbox.take_up_to(&mut out, 1));
+        assert_eq!(out, [b"new"]);
+        assert_eq!(inbox.bytes, 0);
+    }
 
     #[tokio::test]
     async fn stream_window_and_late_offset_bounds() {

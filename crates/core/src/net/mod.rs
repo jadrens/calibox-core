@@ -4,6 +4,7 @@ mod bind;
 mod io;
 mod monitor;
 mod options;
+mod receive;
 mod socket;
 mod tcp_cc;
 mod tcp_cc_config;
@@ -33,6 +34,7 @@ pub use monitor::{
     is_local_ip, network_generation, notify_network_changed, subscribe_network_changes,
 };
 pub use options::{Congestion, HappyEyeballsOptions, IpVersion, deserialize_congestion};
+pub use receive::{receive_handle, tunnel_socket};
 #[cfg(windows)]
 pub use socket::effective_outbound_ifindex;
 #[cfg(unix)]

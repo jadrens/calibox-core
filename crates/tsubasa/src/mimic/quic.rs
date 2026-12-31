@@ -1154,16 +1154,24 @@ impl ShortHeader {
 
     /// Unwraps a QUIC short-header datagram back to `sid[4] | counter[8] | sealed`.
     pub fn unwrap(&self, wire: &[u8]) -> Option<Vec<u8>> {
+        let mut out = wire.to_vec();
+        let len = self.unwrap_in_place(&mut out)?.len();
+        out.drain(..wire.len() - len);
+        Some(out)
+    }
+
+    /// Like [`Self::unwrap`], in the memory of the datagram.
+    pub fn unwrap_in_place<'a>(&self, wire: &'a mut [u8]) -> Option<&'a mut [u8]> {
         let at = self.header_at(wire)?;
-        let mut out = wire[at..].to_vec();
-        let m = self.mask(&out[SHORT_HDR_INNER..]);
-        for (dst, mb) in out[..SHORT_HDR_INNER].iter_mut().zip(m.iter()) {
+        let (outer, inner) = wire.split_at_mut(at);
+        let m = self.mask(&inner[SHORT_HDR_INNER..]);
+        for (dst, mb) in inner[..SHORT_HDR_INNER].iter_mut().zip(m.iter()) {
             *dst ^= *mb;
         }
-        if at == DATA_OVERHEAD_CLIENT && !self.known(&wire[1..at], &out[..5]) {
+        if at == DATA_OVERHEAD_CLIENT && !self.known(&outer[1..], &inner[..5]) {
             return None;
         }
-        Some(out)
+        Some(inner)
     }
 
     /// Unmasks only the session ID (and checks the DCID on the server side).

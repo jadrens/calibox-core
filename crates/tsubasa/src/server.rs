@@ -1468,8 +1468,8 @@ async fn carry_recv_loop(
                     if ShortHeader::is_short_header(wire)
                         && let Some(sid) = carry_short.peek_sid(wire)
                         && let Some(cs) = sessions.read().get(&sid).cloned()
-                        && let Some(inner) = carry_short.unwrap(wire)
-                        && let Ok(outcome) = cs.link.open_unwrapped_with_overhead(&inner, 9, now)
+                        && let Some(mut inner) = carry_short.unwrap(wire)
+                        && let Ok(outcome) = cs.link.open_unwrapped(&mut inner, 9, now)
                     {
                         *cs.last_seen.write() = now;
                         if outcome.newest {
@@ -1481,7 +1481,7 @@ async fn carry_recv_loop(
                                     socket: Arc::clone(&socket),
                                     session: Arc::clone(&cs),
                                 };
-                                dispatch_udp_datagram(&data, inner_reply, None, now, &state);
+                                dispatch_udp_datagram(data, inner_reply, None, now, &state);
                             }
                             LinkEvent::Data { data, .. } if data.len() >= 2 => {
                                 let inner_reply = ReplyTarget::Carry {
@@ -1612,7 +1612,8 @@ async fn carry_recv_loop(
                         continue;
                     };
                     let recv_ov = if carry_obfs.is_some() { OBFS_OVERHEAD } else { 0 };
-                    let Ok(outcome) = cs.link.open_unwrapped_with_overhead(inner, recv_ov, now)
+                    let mut own = inner.to_vec();
+                    let Ok(outcome) = cs.link.open_unwrapped(&mut own, recv_ov, now)
                     else {
                         continue;
                     };
@@ -1638,7 +1639,7 @@ async fn carry_recv_loop(
                                 socket: Arc::clone(&socket),
                                 session: Arc::clone(&cs),
                             };
-                            dispatch_udp_datagram(&data, inner_reply, None, now, &state);
+                            dispatch_udp_datagram(data, inner_reply, None, now, &state);
                         }
                         LinkEvent::Data { data, .. } if data.len() >= 2 => {
                             let inner_reply = ReplyTarget::Carry {
@@ -1696,10 +1697,10 @@ fn try_dispatch_session_or_init(
             if ss.user_idx != user_idx {
                 continue;
             }
-            let Some(inner) = uk.short_hdr.unwrap(wire) else {
+            let Some(mut inner) = uk.short_hdr.unwrap(wire) else {
                 continue;
             };
-            if let Ok(outcome) = ss.link.open_unwrapped_with_overhead(&inner, 9, now) {
+            if let Ok(outcome) = ss.link.open_unwrapped(&mut inner, 9, now) {
                 let shaper = WireShaper::QuicShort(Arc::clone(&uk.short_hdr));
                 handle_outcome(&ss, base_reply.clone(), shaper, now, outcome, state);
                 return true;
@@ -1724,13 +1725,10 @@ fn try_dispatch_session_or_init(
             if ss.user_idx != user_idx {
                 continue;
             }
-            let Some(inner) = uk.record_shaper.unwrap(wire) else {
+            let Some(mut inner) = uk.record_shaper.unwrap(wire) else {
                 continue;
             };
-            if let Ok(outcome) = ss
-                .link
-                .open_unwrapped_with_overhead(&inner, RECORD_OVERHEAD, now)
-            {
+            if let Ok(outcome) = ss.link.open_unwrapped(&mut inner, RECORD_OVERHEAD, now) {
                 let shaper = WireShaper::TlsRecord(Arc::clone(&uk.record_shaper));
                 let joined = session_allows_joined_faketcp(&shaper, ss.link.session());
                 handle_outcome(
@@ -1760,13 +1758,10 @@ fn try_dispatch_session_or_init(
             if ss.user_idx != user_idx {
                 continue;
             }
-            let Some(inner) = uk.obfs_plain.unwrap(wire) else {
+            let Some(mut inner) = uk.obfs_plain.unwrap(wire) else {
                 continue;
             };
-            if let Ok(outcome) = ss
-                .link
-                .open_unwrapped_with_overhead(&inner, OBFS_OVERHEAD, now)
-            {
+            if let Ok(outcome) = ss.link.open_unwrapped(&mut inner, OBFS_OVERHEAD, now) {
                 let obfs = Arc::clone(uk.obfs_for_wire(wire, under_tcp));
                 let shaper = WireShaper::Obfs(obfs);
                 let joined = session_allows_joined_faketcp(&shaper, ss.link.session());
@@ -1783,10 +1778,14 @@ fn try_dispatch_session_or_init(
         }
     }
 
+    let mut own;
     if let Some(sid) = peek_session_id(wire)
         && sid != 0
         && let Some(ss) = state.sessions.read().get(&sid).cloned()
-        && let Ok(outcome) = ss.link.open_unwrapped_with_overhead(wire, 0, now)
+        && let Ok(outcome) = {
+            own = wire.to_vec();
+            ss.link.open_unwrapped(&mut own, 0, now)
+        }
     {
         handle_outcome(
             &ss,
@@ -2095,7 +2094,7 @@ fn handle_outcome(
     reply: ReplyTarget,
     path_shaper: WireShaper,
     now: Instant,
-    outcome: OpenOutcome,
+    outcome: OpenOutcome<'_>,
     state: &Arc<ServerState>,
 ) {
     *ss.last_seen.write() = now;
@@ -2190,7 +2189,7 @@ fn handle_outcome(
                 }
                 _ => create_server_stream_conn(Arc::clone(ss), token, state),
             };
-            st.conn.receive(&data);
+            st.conn.receive(data);
         }
         LinkEvent::Keepalive
         | LinkEvent::None

@@ -983,6 +983,16 @@ impl Session {
     /// The anti-replay window is mutated **only** after AEAD verification succeeds, so
     /// forged or tampered packets can never pollute the window.
     pub fn open(&self, pkt: &[u8]) -> Result<(u8, u64, Vec<u8>)> {
+        let mut buf = pkt.to_vec();
+        let (path, ctr, len) = self.open_in_place(&mut buf)?;
+        buf.truncate(HEADER_SIZE + len);
+        buf.drain(..HEADER_SIZE);
+        Ok((path, ctr, buf))
+    }
+
+    /// Like [`Session::open`], in place: what was in the packet is behind its header afterwards, so
+    /// many bytes as the last value says.
+    pub fn open_in_place(&self, pkt: &mut [u8]) -> Result<(u8, u64, usize)> {
         if pkt.len() < DATA_OVERHEAD {
             return Err(CryptoError::ShortPacket.into());
         }
@@ -1006,17 +1016,16 @@ impl Session {
         };
 
         let nonce = nonce_for(ctr);
-        let mut pt = pkt[HEADER_SIZE..].to_vec();
-        let pt_len = phase_keys
+        let (header, sealed) = pkt.split_at_mut(HEADER_SIZE);
+        let len = phase_keys
             .recv
             .open_in_place(
                 AwsNonce::assume_unique_for_key(nonce),
-                Aad::from(&pkt[..HEADER_SIZE]),
-                &mut pt,
+                Aad::from(&*header),
+                sealed,
             )
             .map_err(|_| CryptoError::AuthFailed)?
             .len();
-        pt.truncate(pt_len);
 
         let verdict = {
             let mut st = self.state.lock();
@@ -1025,7 +1034,7 @@ impl Session {
             w.admit(number)
         };
         match verdict {
-            ReplayVerdict::Accepted => Ok((path, ctr, pt)),
+            ReplayVerdict::Accepted => Ok((path, ctr, len)),
             ReplayVerdict::Duplicate => Err(CryptoError::Replay.into()),
             ReplayVerdict::TooOld => Err(CryptoError::ReplayTooOld.into()),
         }

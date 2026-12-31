@@ -45,7 +45,7 @@ outbounds:
     # window: 'none'                            # none | auto | lo-hi
     # policy: auto                              # auto | pad-up | split | pad-only．默认：auto
     # tail-repair: true                         # 条带尾部前向冗余修复．默认：true
-    # stream-window: 8388608                    # 单流接收窗口字节数（0 使用默认 8 MiB）
+    # stream-window: 8388608                    # 单流接收窗口字节数（0 表示从 conn-window 的四分之一开始，读得快时增到一半）
     # conn-window: 33554432                     # 连接总接收窗口字节数（0 使用默认 32 MiB）
     # send-buffer: 8388608                      # 一个连接内所有流共用的发送缓冲字节数（0 使用默认 8 MiB）
     # max-streams: 1024                         # 最大并发流数（0 使用默认 1024）

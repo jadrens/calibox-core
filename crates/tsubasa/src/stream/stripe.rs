@@ -7,7 +7,9 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::cc;
-use crate::fec::{Block, Repair};
+use crate::fec::{self, Block, Repair};
+
+use super::wire::own_part;
 
 pub const STRIPE_MIN: usize = 64;
 pub const STRIPE_MAX: usize = 256;
@@ -449,6 +451,24 @@ impl RecvStore {
         true
     }
 
+    /// Takes the bytes of packet `pn` out. It stays known to have arrived.
+    pub fn lend(&mut self, pn: u64) -> Option<Vec<u8>> {
+        let b = self.slot_mut(pn)?.b.take()?;
+        self.held = self.held.saturating_sub(b.len());
+        Some(b)
+    }
+
+    /// Puts back what `lend` took. Returns it where nothing keeps it any more.
+    pub fn give_back(&mut self, pn: u64, b: Vec<u8>) -> Option<Vec<u8>> {
+        let len = b.len();
+        match self.slot_mut(pn) {
+            Some(sl) if sl.b.is_none() => sl.b = Some(b),
+            _ => return Some(b),
+        }
+        self.held += len;
+        None
+    }
+
     pub fn slot(&self, pn: u64) -> Option<&RecvSlot> {
         if pn < self.base {
             return None;
@@ -466,12 +486,6 @@ impl RecvStore {
     }
 }
 
-/// One received repair symbol for a stripe.
-pub struct RecvRepair {
-    pub seed: u32,
-    pub coded: Vec<u8>,
-}
-
 /// Receiver's state for one stripe.
 pub struct RecvSet {
     pub first: u64,
@@ -480,7 +494,9 @@ pub struct RecvSet {
     pub e: usize,
     pub got: usize,
     pub whole: bool,
-    pub repairs: Vec<RecvRepair>,
+    /// How many of its repairs are with a `Rebuild` that is under way.
+    pub lent: usize,
+    pub repairs: Vec<Repair>,
 }
 
 impl RecvSet {
@@ -492,8 +508,44 @@ impl RecvSet {
             e: 0,
             got: 0,
             whole: false,
+            lent: 0,
             repairs: Vec::new(),
         }
+    }
+}
+
+/// The missing packets of one stripe, rebuilt from what is here of it.
+pub struct Rebuild {
+    pub first: u64,
+    pub k: usize,
+    pub e: usize,
+    /// The packets that are here: number, place in the stripe, bytes.
+    pub have: Vec<(u64, usize, Vec<u8>)>,
+    pub repairs: Vec<Repair>,
+    /// The packets that were missing. None before `run`, or where the repairs do not suffice.
+    pub rebuilt: Option<Vec<Vec<u8>>>,
+}
+
+impl Rebuild {
+    pub fn missing(&self) -> usize {
+        self.k - self.have.len()
+    }
+
+    pub fn run(&mut self) {
+        let mut halves: Vec<Option<&[u8]>> = vec![None; 2 * self.k];
+        for (_, i, raw) in &self.have {
+            let b = own_part(raw);
+            let (lo, hi) = b.split_at(b.len().div_ceil(2));
+            halves[2 * i] = Some(lo);
+            halves[2 * i + 1] = Some(hi);
+        }
+        self.rebuilt = fec::rebuild(&halves, &self.repairs, self.e).map(|symbols| {
+            // Those of one packet come one behind the other.
+            symbols
+                .chunks_exact(2)
+                .map(|two| [two[0].1.as_slice(), two[1].1.as_slice()].concat())
+                .collect()
+        });
     }
 }
 
