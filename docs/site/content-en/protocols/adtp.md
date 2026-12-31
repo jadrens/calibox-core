@@ -143,7 +143,7 @@ A `SYN` with data is uncommon on the internet. Some firewalls drop or log it.
 
 **Rate control of FEC mode.** The sender measures the bandwidth that arrives, sends at that rate, and keeps about two round trips of data in flight at most. Random loss does not lower the rate.
 
-1. Start: the rate grows about 2.8 times per round trip until the bandwidth stops growing or a queue builds up.
+1. Start: the rate grows about 2.8 times per round trip until the bandwidth stops growing or a queue builds up. With a round-trip time above 100 ms, a queue first slows the growth to about 1.4 times, and only one that does not go away ends the start, because a receiver that is slow for a moment looks like a queue too. If clearly more packets get lost once there is a queue, the start ends at once.
 2. Steady: the sender follows the measured bandwidth. Every 2.5 seconds it tries 25% more for a short time. It goes on as long as all that is added arrives, else it slows down to drain the queue. If a queue ended the startup, the first try comes after 3 round trips: a receiver that is slow for a moment looks like a queue too.
 3. If a higher rate causes more loss, the extra loss counts as congestion and is not made up for with more packets. When the last 8 round-trip samples all show a queue, the sender slows down. Round trips that jump up and down are jitter and do not count as a queue. Packets that merely arrive late do not count as lost.
 

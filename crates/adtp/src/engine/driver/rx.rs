@@ -475,6 +475,7 @@ impl ConnDriver {
             self.recover_lost(frames, next_gen);
         }
 
+        let alone = self.paths().filter(|p| p.usable()).count() < 2;
         let min_rtt_us = self.path.arq.rtt.min_rtt_us;
         let srtt_us = self.path.arq.rtt.srtt_us;
         let q_delay_us = self.path.arq.rtt.queueing_delay_us();
@@ -544,6 +545,7 @@ impl ConnDriver {
                     arrived: &outcome.arrived_sent_at,
                     lost: &lost_sent_at,
                     found: outcome.spurious_losses as usize,
+                    alone,
                 });
                 // As many packets as a round trip holds, but not so few that the number of
                 // losses in a stripe is mostly chance.
