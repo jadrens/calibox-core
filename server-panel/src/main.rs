@@ -107,7 +107,12 @@ fn setup(path: &std::path::Path, listen: std::net::SocketAddr) -> Result<()> {
         tls::acceptor(&settings, path)?;
     }
     settings.save(path)?;
-    println!("Address:  {}\nPassword: {password}", server::url(&settings));
+    let address = if listen.ip().is_unspecified() {
+        format!("https://<server>:{}/", listen.port())
+    } else {
+        server::url(&settings)
+    };
+    println!("Address:  {address}\nPassword: {password}");
     if settings.tls() {
         println!(
             "The panel made its own certificate, so the browser warns once. Its SHA-256 is\n{}",
