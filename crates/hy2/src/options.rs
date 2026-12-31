@@ -333,7 +333,7 @@ impl Quic {
         &self,
         client: bool,
         early: bool,
-        obfs: Option<Option<u16>>,
+        obfs: Option<&crate::obfs::Obfs>,
     ) -> Result<Arc<TransportConfig>> {
         use crate::congestion::{BbrProfile, ProfileFactory};
         let mut t = TransportConfig::default();
@@ -350,10 +350,11 @@ impl Quic {
             ensure!((4..=20000).contains(&self.cwnd), "invalid QUIC cwnd");
         }
         let max_quic_mtu: u16 = match obfs {
-            Some(max_pkt) => max_pkt
+            Some(obfs) => obfs
+                .max_packet_size()
                 .unwrap_or(1452)
-                .saturating_sub(crate::obfs::SALT_LEN as u16)
-                .min(1452 - crate::obfs::SALT_LEN as u16),
+                .min(1452)
+                .saturating_sub(obfs.overhead() as u16),
             None => 1452,
         };
         if self.udp_mtu != 0 {

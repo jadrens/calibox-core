@@ -21,6 +21,7 @@ Hysteria 2 (`calibox-hy2`) is a proxy protocol over QUIC / HTTP/3, built on `xra
 
 - **UDP port**: a single port or a hopping range. The client requires `hop-interval >= 5s`. The server opens up to `256` sockets for `hop-ports`.
 - **Salamander** (optional): packets are sent as `8B random salt + (payload XOR BLAKE2b-256(password || salt))`. This lowers the maximum QUIC `udp-mtu` by 8B and disables UDP GSO.
+- **Packet header** (optional): each packet starts with a header of SRTP, WeChat video calls, DTLS, µTP or WireGuard. The receiver removes it without checking it. It works on its own or outside Salamander, and lowers the maximum by another 4B or 13B.
 - **QUIC v1 / TLS 1.3 (`h3`)**: Chrome Parrot is enabled by default on the client. mTLS, custom CA, SHA-256 leaf pinning, and `ECHConfigList` are supported.
 - **HTTP/3 multiplexing**: TCP streams open with frame type `0x401`. UDP uses QUIC `DATAGRAM`, with fragmentation and reassembly by `SessionID + PacketID`. Unauthenticated requests go to `masque` (`404`, `string`, `file`, or `proxy`).
 

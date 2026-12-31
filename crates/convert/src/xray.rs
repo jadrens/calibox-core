@@ -597,6 +597,50 @@ fn kebab(camel: &str) -> String {
     out
 }
 
+/// `finalmask.udp`, which goes from the mask next to QUIC to the one next to the network.
+fn udp_mask(masks: &[Value]) -> Result<Option<Value>, String> {
+    let unsupported = || Err("unsupported traffic mask".to_owned());
+    let header = |mask: &Value| {
+        let mask = mask.as_object()?;
+        (text(mask, "type")? == "mkcp-legacy").then_some(())?;
+        let header = text(object(mask, "settings")?, "header")?.to_ascii_lowercase();
+        ["srtp", "wechat", "dtls", "utp", "wireguard"]
+            .contains(&header.as_str())
+            .then_some(header)
+    };
+    let (salamander, header) = match masks {
+        [] => return Ok(None),
+        [one] => match header(one) {
+            Some(header) => return Ok(Some(json!({ "type": "header", "header": header }))),
+            None => (one, None),
+        },
+        [first, second] => match header(second) {
+            Some(header) => (first, Some(header)),
+            None => return unsupported(),
+        },
+        _ => return unsupported(),
+    };
+    let Some(mask) = salamander
+        .as_object()
+        .filter(|mask| text(mask, "type") == Some("salamander"))
+    else {
+        return unsupported();
+    };
+    let empty = Object::new();
+    let settings = object(mask, "settings").unwrap_or(&empty);
+    if settings.contains_key("packetSize") {
+        return unsupported();
+    }
+    let Some(password) = text(settings, "password").filter(|p| !p.is_empty()) else {
+        return Err("obfs password is missing".to_owned());
+    };
+    let mut obfs = json!({ "type": "salamander", "password": password });
+    if let Some(header) = header {
+        obfs["header"] = json!(header);
+    }
+    Ok(Some(obfs))
+}
+
 fn hysteria(
     settings: &Object,
     stream: &Object,
@@ -621,14 +665,8 @@ fn hysteria(
     }
 
     let mask = object(stream, "finalmask").unwrap_or(&empty);
-    match array(mask, "udp") {
-        [] => {}
-        [Value::Object(one)] if text(one, "type") == Some("salamander") => {
-            p.insert("obfs".to_owned(), json!("salamander"));
-            let options = object(one, "settings").unwrap_or(&empty);
-            copy(options, "password", p, "obfs-password");
-        }
-        _ => return Err("unsupported traffic mask".to_owned()),
+    if let Some(obfs) = udp_mask(array(mask, "udp"))? {
+        p.insert("obfs".to_owned(), obfs);
     }
     let quic = object(mask, "quicParams").unwrap_or(&empty);
     match text(quic, "congestion") {

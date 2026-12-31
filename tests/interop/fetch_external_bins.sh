@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Download and SHA-256-verify pinned official linux-amd64 binaries for bidirectional interop CI:
-#   - XTLS/Xray-core          v26.12.22
+#   - XTLS/Xray-core          v26.12.31
 #   - MetaCubeX/mihomo        v1.19.36 (amd64-compatible baseline)
 #   - SagerNet/sing-box       v1.14.11
 #   - HyNetworks/hysteria     app/v2.14.1 (baseline non-AVX)
@@ -13,9 +13,9 @@ mkdir -p "$BIN_DIR"
 BIN_DIR="$(cd "$BIN_DIR" && pwd)"
 MANIFEST="$BIN_DIR/.binaries.sha256"
 
-XRAY_VER="v26.12.22"
+XRAY_VER="v26.12.31"
 XRAY_URL="https://github.com/XTLS/Xray-core/releases/download/${XRAY_VER}/Xray-linux-64.zip"
-XRAY_SHA256="70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e"
+XRAY_SHA256="0bbcb82064445b3bac014f36769a5edb0450572648663980b37348c4ecd2b6dd"
 
 MIHOMO_VER="v1.19.36"
 MIHOMO_URL="https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VER}/mihomo-linux-amd64-compatible-${MIHOMO_VER}.gz"
