@@ -46,6 +46,15 @@ impl Level {
             _ => Self::L3,
         }
     }
+
+    /// How the web API calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::L4T => "l4t",
+            Self::L4UT => "l4ut",
+            Self::L3 => "l3",
+        }
+    }
 }
 
 pub struct Protocol {

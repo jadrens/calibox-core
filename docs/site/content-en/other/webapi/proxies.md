@@ -30,10 +30,11 @@ Returns all nodes and groups by name, including the built-in `DIRECT`, `REJECT` 
       "name": "edge-2",
       "type": "Socks5",
       "udp": true,
+      "layer": "l4ut",
       "dialer-proxy": "pool",
       "history": []
     },
-    "DIRECT": { "name": "DIRECT", "type": "Direct", "udp": true, "history": [] }
+    "DIRECT": { "name": "DIRECT", "type": "Direct", "udp": true, "layer": "l3", "history": [] }
   }
 }
 ```
@@ -47,6 +48,8 @@ Returns all nodes and groups by name, including the built-in `DIRECT`, `REJECT` 
 | `hidden`, `icon` | Groups only: present when `hide-and-seek: true` or `icon` is configured |
 | `switch-behavior` | Groups only: what happens to connections on a switch, see [groups](/docs/config/group/) |
 | `udp` | Whether the node carries UDP. Absent for groups and `REJECT` |
+| `layer` | The [traffic level](/docs/config/outbounds/#traffic-levels) of the node: `l3`, `l4ut` or `l4t`. Absent for groups and `REJECT` |
+| `transport` | What the protocol runs over. For `vless`, `lfp`, `ss` and `ss2022` this is `transport.type`, or `dirtls` if DirTLS is on. For `tsubasa` it is `transport`, followed by `look` if set, like `faketcp-tls`. For `https` it is `tls`. For `naive` it is `quic` with `quic: true`, otherwise absent. Absent for all other types |
 | `dialer-proxy` | The configured upstream hop. Absent if there is none |
 | `alive` | Whether the last delay test succeeded. Also `false` after [`max-failed-times`](/docs/config/group/#health-checks) failed connections in a row. Absent before the first test. `false` for a node disabled by [`on-unprivileged`](/docs/config/config/#config-on-unprivileged) |
 | `history` | Up to 10 delay tests, oldest first. `delay` is in milliseconds, `0` means failed |

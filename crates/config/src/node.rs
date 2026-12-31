@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -403,6 +404,28 @@ impl Node {
             .and_then(Value::as_object)
             .and_then(|t| t.get("type"))
             .and_then(Value::as_str)
+    }
+
+    /// What the protocol runs over, for the dashboard. `None` if the protocol leaves no choice.
+    pub fn transport_name(&self) -> Option<Cow<'_, str>> {
+        let quic = self.option("quic").and_then(Value::as_bool) == Some(true);
+        match self.kind.as_str() {
+            // Its label is the same as that of `http`.
+            "https" => Some("tls".into()),
+            "naive" if quic => Some("quic".into()),
+            "tsubasa" => {
+                let transport = self.tsubasa_transport().ok()??;
+                Some(match self.tsubasa_look() {
+                    None | Some("none") => transport.into(),
+                    Some(look) => format!("{transport}-{look}").into(),
+                })
+            }
+            _ if self.uses_dirtls() => Some("dirtls".into()),
+            _ if self.protocol().is_some_and(|p| p.adtp) => {
+                Some(self.transport_type().unwrap_or("tcp").into())
+            }
+            _ => None,
+        }
     }
 
     pub fn adtp_transport(&self) -> Option<&'static AdtpTransport> {

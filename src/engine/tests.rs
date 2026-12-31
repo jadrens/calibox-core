@@ -1074,6 +1074,53 @@ route:
         )
     }
 
+    #[test]
+    fn proxies_snapshot_has_transport_and_layer_of_nodes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let yaml = format!(
+            r#"config:
+  data-dir: '{}'
+inbounds:
+  - {{ name: client-in, type: socks5, listen: '127.0.0.1:1080' }}
+outbounds:
+  - {{ name: web, type: http, server: 127.0.0.1, port: 9 }}
+  - {{ name: plain, type: direct }}
+  - name: ss
+    type: ss
+    server: 127.0.0.1
+    port: 9
+    cipher: aes-128-gcm
+    password: hidden-password
+    transport: {{ type: adtp-udp-obfs, config: {{ obfs-password: hidden-password }} }}
+groups:
+  - {{ name: pool, type: select, proxies: [ss, web] }}
+dns:
+  enable: false
+route:
+  - MATCH,pool
+"#,
+            dir.path().display()
+        );
+        let cfg = Config::parse(&dir.path().join("cfg.yaml"), &yaml)?;
+        let engine = Engine::build(&cfg, Arc::new(Native), false, None)?;
+        let raw = Control::proxies(&engine);
+        assert_eq!(raw["ss"]["transport"], "adtp-udp-obfs");
+        assert!(raw["web"].get("transport").is_none());
+        for (name, layer) in [
+            ("ss", "l4ut"),
+            ("web", "l4t"),
+            ("plain", "l3"),
+            ("DIRECT", "l3"),
+        ] {
+            assert_eq!(raw[name]["layer"], layer, "{name}");
+        }
+        for name in ["pool", "GLOBAL", "REJECT"] {
+            assert!(raw[name].get("layer").is_none(), "{name}");
+        }
+        assert!(!raw.to_string().contains("hidden-password"));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn proxies_snapshot_exposes_switch_behavior_and_defaults_to_reset_conn() -> Result<()> {
         let dir = tempfile::tempdir()?;
