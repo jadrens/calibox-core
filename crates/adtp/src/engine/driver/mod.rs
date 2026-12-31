@@ -526,7 +526,7 @@ impl ConnDriver {
         }
         let risk = self.stripe_risk();
         match &mut self.path.ctrl {
-            ModeController::Fec { stripes_tx, .. } => stripes_tx.owes_repair(risk),
+            ModeController::Fec { stripes_tx, .. } => stripes_tx.owes_piece(risk),
             ModeController::Retransmit { .. } => false,
         }
     }
@@ -1630,7 +1630,7 @@ mod tests {
         let mut stream = drv.mux.open_stream();
         stream.write_all(b"first").await.unwrap();
         let first = drv.plan_next_tx_packet(0, budget, None, now).unwrap();
-        assert_eq!(first.packet.stripe, Some(0));
+        assert_eq!(first.packet.stripe.map(|p| p.stripe), Some(0));
         drv.record_sent(
             first.packet,
             first.has_data_frame,
@@ -1657,7 +1657,7 @@ mod tests {
         let second = drv
             .plan_next_tx_packet(0, budget, None, now + Duration::from_millis(20))
             .unwrap();
-        assert_eq!(second.packet.stripe, Some(1));
+        assert_eq!(second.packet.stripe.map(|p| p.stripe), Some(1));
         drv.record_sent(
             second.packet,
             second.has_data_frame,
@@ -1714,7 +1714,7 @@ mod tests {
         let third = drv
             .plan_next_tx_packet(0, budget, None, switched_at)
             .unwrap();
-        assert_eq!(third.packet.stripe, Some(2));
+        assert_eq!(third.packet.stripe.map(|p| p.stripe), Some(2));
         drv.record_sent(
             third.packet,
             third.has_data_frame,

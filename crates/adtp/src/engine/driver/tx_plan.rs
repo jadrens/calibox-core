@@ -10,6 +10,7 @@ use bytes::Bytes;
 
 use crate::arq::SentPacket;
 use crate::clock::Instant;
+use crate::stripe::{Owed, Piece};
 use crate::wire::{FLAG_ACK_ELICITING, FLAG_FEC_REPAIR, FLAG_SPIN, Frame, seal_short_packet_into};
 
 use super::super::controller::ModeController;
@@ -185,7 +186,7 @@ impl ConnDriver {
     }
 
     /// Encode a packet's stream frames as the next one of the current stripe.
-    fn add_to_stripe(&mut self, piece: Vec<u8>, now: Instant) -> Option<u64> {
+    fn add_to_stripe(&mut self, piece: Vec<u8>, now: Instant) -> Option<Piece> {
         let ModeController::Fec { stripes_tx, .. } = &mut self.path.ctrl else {
             return None;
         };
@@ -200,11 +201,14 @@ impl ConnDriver {
             data,
         }
         .encode(&mut self.tx_plain_buf);
-        Some(stripe)
+        Some(Piece {
+            stripe,
+            index: Some(index),
+        })
     }
 
     /// The packet with this piece did not leave.
-    pub(super) fn piece_unsent(&mut self, stripe: Option<u64>) {
+    pub(super) fn piece_unsent(&mut self, stripe: Option<Piece>) {
         if let ModeController::Fec { stripes_tx, .. } = &mut self.path.ctrl
             && let Some(stripe) = stripe
         {
@@ -482,10 +486,24 @@ impl ConnDriver {
         if pacer_ready && repair_due && frames.is_empty() {
             let risk = self.stripe_risk();
             if let ModeController::Fec { stripes_tx, .. } = &mut self.path.ctrl
-                && let Some(repair) = stripes_tx.next_repair(risk)
+                && let Some(owed) = stripes_tx.next_owed(risk)
             {
-                stripe = Some(repair.stripe);
-                Frame::StripeRepair(repair).encode(&mut self.tx_plain_buf);
+                stripe = Some(owed.piece());
+                let frame = match owed {
+                    Owed::Repair(repair) => Frame::StripeRepair(repair),
+                    Owed::Packet {
+                        stripe,
+                        index,
+                        length_before,
+                        data,
+                    } => Frame::Stripe {
+                        stripe,
+                        index,
+                        length_before,
+                        data,
+                    },
+                };
+                frame.encode(&mut self.tx_plain_buf);
                 ack_eliciting = true;
                 has_data_frame = true;
             }

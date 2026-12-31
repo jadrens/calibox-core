@@ -548,6 +548,7 @@ impl ConnDriver {
                 // As many packets as a round trip holds, but not so few that the number of
                 // losses in a stripe is mostly chance.
                 stripes_tx.set_size((rate.cwnd() as usize / 2 / frame_budget).max(64));
+                stripes_tx.set_path_loss(rate.path_loss());
                 fec_enc.set_span(Duration::from_micros(
                     (srtt_us.saturating_mul(5) / 4).clamp(40_000, 250_000),
                 ));

@@ -132,12 +132,13 @@ A `SYN` with data is uncommon on the internet. Some firewalls drop or log it.
 
 ## Core Mechanisms
 
-**FEC mode** (`cid & 1 == 0`, default) sends streams in coded stripes. A lost packet is not sent again; a new repair takes its place. `DATAGRAM` is protected by repairs over a sliding window and is not resent either. Acknowledgements use `FEC_ACK`. This mode has its own rate control and does not use the algorithms of `congestion`. While nothing is lost, streams get no repairs and datagrams only a few.
+**FEC mode** (`cid & 1 == 0`, default) sends streams in coded stripes. A new repair takes the place of a lost packet. Only when many are lost at once are some sent again. `DATAGRAM` is protected by repairs over a sliding window and is not resent either. Acknowledgements use `FEC_ACK`. This mode has its own rate control and does not use the algorithms of `congestion`. While nothing is lost, streams get no repairs and datagrams only a few.
 
 **Coded stripes.** The sender groups consecutive packets with stream data into a stripe of about half a round trip, between 64 and 255 packets. A repair is a random linear combination of all packets of the stripe, and any repair can stand in for any lost packet.
 
 - `FEC_ACK` tells how many useful pieces of each stripe have arrived. From this the sender knows how many are missing, without having to know which.
 - The number of repairs follows from the loss rate and the binomial distribution. While more data is waiting, the sender adds the average number, and the next round fills what is still missing. At the end of the data it adds more, so that the chance of falling short is below 1%.
+- If a stripe lost more than 16 packets, those beyond that are sent again as they were. Rebuilding one takes work on the whole stripe, and rebuilding many would hold up a slow receiver.
 - When no data comes for about an eighth of a round trip, an unfinished stripe ends early and its repairs are sent.
 
 **Rate control of FEC mode.** The sender measures the bandwidth that arrives, sends at that rate, and keeps about two round trips of data in flight at most. Random loss does not lower the rate.
