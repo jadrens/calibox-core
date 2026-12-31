@@ -2003,8 +2003,9 @@ impl Driver {
                         } else {
                             let start = (st.recv_next - off) as usize;
                             st.deliver(&data[start..]);
-                            while !st.segs.is_empty() && st.segs[0].off <= st.recv_next {
-                                let sg = st.segs.remove(0);
+                            while st.segs.front().is_some_and(|sg| sg.off <= st.recv_next)
+                                && let Some(sg) = st.segs.pop_front()
+                            {
                                 let e = sg.off.saturating_add(sg.b.len() as u64);
                                 if e > st.recv_next {
                                     let seg_start = (st.recv_next - sg.off) as usize;

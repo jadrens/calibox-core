@@ -312,6 +312,8 @@ mod net_tests {
             tcp_send_buffer_bytes: 128 * 1024,
             udp_recv_buffer_bytes: 256 * 1024,
             udp_send_buffer_bytes: 256 * 1024,
+            udp_recv_buffer_fixed: true,
+            udp_send_buffer_fixed: false,
         };
         configure_socket_tuning(custom);
         assert_eq!(socket_tuning(), custom);
@@ -446,20 +448,20 @@ mod net_tests {
     }
 
     #[test]
-    fn resolve_udp_buffer_size_prefers_explicit_configured_value() {
-        // Explicit smaller configured buffer overrides larger preferred value.
-        assert_eq!(
-            resolve_udp_buffer_size(64 * 1024, 4 * 1024 * 1024),
-            64 * 1024
-        );
-        // Explicit larger configured buffer overrides smaller preferred value.
-        assert_eq!(
-            resolve_udp_buffer_size(8 * 1024 * 1024, 1024 * 1024),
-            8 * 1024 * 1024
-        );
-        // Zero configured value falls back to preferred.
-        assert_eq!(resolve_udp_buffer_size(0, 4 * 1024 * 1024), 4 * 1024 * 1024);
-        assert_eq!(resolve_udp_buffer_size(0, 0), 0);
+    fn a_profile_does_not_shrink_the_udp_buffer_of_a_tunnel() {
+        const K: usize = 1024;
+        for (configured, fixed, preferred, expected) in [
+            (512 * K, false, 7168 * K, 7168 * K),
+            (8192 * K, false, 7168 * K, 8192 * K),
+            (64 * K, true, 7168 * K, 64 * K),
+            (8192 * K, true, 1024 * K, 8192 * K),
+            (0, false, 7168 * K, 7168 * K),
+            (0, true, 7168 * K, 7168 * K),
+            (0, false, 0, 0),
+        ] {
+            let size = resolve_udp_buffer_size(configured, fixed, preferred);
+            assert_eq!(size, expected, "{configured} {fixed} {preferred}");
+        }
     }
 
     #[tokio::test]

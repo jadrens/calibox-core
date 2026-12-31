@@ -572,15 +572,6 @@ impl Link {
         (enc > 0).then(|| (enc - 1) as u8)
     }
 
-    /// Returns an inactive path index (`0..MAX_PATHS`), if any is free.
-    pub fn spare_path(&self) -> Option<u8> {
-        self.paths
-            .iter()
-            .enumerate()
-            .find(|(_, ps)| !ps.active.load(Ordering::Acquire))
-            .map(|(i, _)| i as u8)
-    }
-
     /// Reports whether `path` is active.
     pub fn is_path_active(&self, path: u8) -> bool {
         let idx = (path as usize).min(MAX_PATHS - 1);

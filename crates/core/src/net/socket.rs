@@ -18,6 +18,8 @@ static TCP_RECV_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
 static TCP_SEND_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
 static UDP_RECV_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
 static UDP_SEND_BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
+static UDP_RECV_BUFFER_FIXED: AtomicBool = AtomicBool::new(false);
+static UDP_SEND_BUFFER_FIXED: AtomicBool = AtomicBool::new(false);
 
 /// Process-wide kernel socket tuning parameters derived from top-level `perf`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +31,9 @@ pub struct SocketTuning {
     pub tcp_send_buffer_bytes: usize,
     pub udp_recv_buffer_bytes: usize,
     pub udp_send_buffer_bytes: usize,
+    /// The size is the user's, so that a protocol that asks for more does not get it.
+    pub udp_recv_buffer_fixed: bool,
+    pub udp_send_buffer_fixed: bool,
 }
 
 impl Default for SocketTuning {
@@ -41,6 +46,8 @@ impl Default for SocketTuning {
             tcp_send_buffer_bytes: 0,
             udp_recv_buffer_bytes: 0,
             udp_send_buffer_bytes: 0,
+            udp_recv_buffer_fixed: false,
+            udp_send_buffer_fixed: false,
         }
     }
 }
@@ -57,6 +64,8 @@ pub fn configure_socket_tuning(tuning: SocketTuning) {
     TCP_SEND_BUFFER_BYTES.store(tuning.tcp_send_buffer_bytes, Ordering::Relaxed);
     UDP_RECV_BUFFER_BYTES.store(tuning.udp_recv_buffer_bytes, Ordering::Relaxed);
     UDP_SEND_BUFFER_BYTES.store(tuning.udp_send_buffer_bytes, Ordering::Relaxed);
+    UDP_RECV_BUFFER_FIXED.store(tuning.udp_recv_buffer_fixed, Ordering::Relaxed);
+    UDP_SEND_BUFFER_FIXED.store(tuning.udp_send_buffer_fixed, Ordering::Relaxed);
 }
 
 /// Snapshot currently configured kernel socket tuning parameters.
@@ -69,6 +78,8 @@ pub fn socket_tuning() -> SocketTuning {
         tcp_send_buffer_bytes: TCP_SEND_BUFFER_BYTES.load(Ordering::Relaxed),
         udp_recv_buffer_bytes: UDP_RECV_BUFFER_BYTES.load(Ordering::Relaxed),
         udp_send_buffer_bytes: UDP_SEND_BUFFER_BYTES.load(Ordering::Relaxed),
+        udp_recv_buffer_fixed: UDP_RECV_BUFFER_FIXED.load(Ordering::Relaxed),
+        udp_send_buffer_fixed: UDP_SEND_BUFFER_FIXED.load(Ordering::Relaxed),
     }
 }
 
