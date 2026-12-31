@@ -60,6 +60,8 @@ sudo journalctl -u calibox-core -f                      # shows the log
 
 After a change, reload with `sudo systemctl reload calibox-core`. If the new config has an error, the old one stays in use.
 
+[calibox-panel](https://github.com/jadrens/calibox-panel) can also install and manage the core in the browser. It is a project of its own and downloads the core itself, so do not install the package from here as well.
+
 Start the client and test it on the command line first:
 
 ```sh

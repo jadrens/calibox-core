@@ -120,6 +120,8 @@ calibox-core convert -o config.yaml clash.yaml
 
 也可以[自己构建面板](dashboard/README.md)，由内核在 `/ui/` 提供。
 
+在 Linux 服务器上，可以用 [calibox-panel](https://github.com/jadrens/calibox-panel) 在网页里安装内核、改配置和管理用户。它是独立的项目，单独安装。
+
 ## 性能
 
 数据取多轮中位数，只适合在同一张表内比较。高丢包线路用 alpha-v0.1.2 在本机测得，其余用 alpha-v0.1.1 在 GitHub Actions 的共享虚拟机上测得。测试方法、完整结果和复现命令见[性能基准](https://jadrens.github.io/calibox-core/zh/docs/other/benchmarks/)。

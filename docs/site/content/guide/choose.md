@@ -60,6 +60,8 @@ sudo journalctl -u calibox-core -f                      # 查看日志
 
 修改配置后，用 `sudo systemctl reload calibox-core` 重新加载．新配置有错误时会继续使用旧配置．
 
+也可以用 [calibox-panel](https://github.com/jadrens/calibox-panel) 在网页里安装和管理内核．它是独立的项目，自己下载内核，因此不要同时安装这里的安装包．
+
 客户端启动后，先用命令行测试：
 
 ```sh
