@@ -176,6 +176,48 @@ fn reject_response(status: StatusCode, msg: &str) -> ErrorResponse {
     resp
 }
 
+enum EarlyDataError {
+    InvalidBase64,
+    ExceedsLimit,
+}
+
+fn decode_early_data(text: &str, limit: usize) -> std::result::Result<Vec<u8>, EarlyDataError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unpadded = trimmed.trim_end_matches('=');
+    let eq_count = trimmed.len() - unpadded.len();
+    if unpadded.is_empty()
+        || eq_count > 2
+        || (eq_count > 0 && !trimmed.len().is_multiple_of(4))
+        || unpadded.len() % 4 == 1
+        || !unpadded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'-' | b'_'))
+    {
+        return Err(EarlyDataError::InvalidBase64);
+    }
+    let decoded_len = unpadded.len() / 4 * 3 + (unpadded.len() % 4).saturating_sub(1);
+    if decoded_len > limit {
+        return Err(EarlyDataError::ExceedsLimit);
+    }
+    let res = if unpadded.bytes().any(|b| b == b'+' || b == b'/') {
+        let normalized: String = unpadded
+            .chars()
+            .map(|c| match c {
+                '+' => '-',
+                '/' => '_',
+                _ => c,
+            })
+            .collect();
+        URL_SAFE_NO_PAD.decode(&normalized)
+    } else {
+        URL_SAFE_NO_PAD.decode(unpadded)
+    };
+    res.map_err(|_| EarlyDataError::InvalidBase64)
+}
+
 async fn client_ws_handshake<S>(
     req: Request<()>,
     mut stream: S,
@@ -379,31 +421,9 @@ pub async fn accept(stream: Stream, opts: &WsOptions) -> Result<Stream> {
                     MAX_EARLY_DATA_LIMIT
                 };
                 let text_opt = raw_val.to_str().ok();
-                let decoded = text_opt.map(|text| {
-                    let normalized: String = text
-                        .trim()
-                        .chars()
-                        .map(|c| match c {
-                            '+' => '-',
-                            '/' => '_',
-                            _ => c,
-                        })
-                        .filter(|&c| c != '=')
-                        .collect();
-                    if normalized.is_empty() {
-                        Ok(Vec::new())
-                    } else {
-                        URL_SAFE_NO_PAD.decode(&normalized)
-                    }
-                });
+                let decoded = text_opt.map(|text| decode_early_data(text, early_limit));
                 match decoded {
                     Some(Ok(bytes)) if !bytes.is_empty() => {
-                        if bytes.len() > early_limit {
-                            return Err(reject_response(
-                                StatusCode::BAD_REQUEST,
-                                "early data exceeds limit",
-                            ));
-                        }
                         early_data = Some(bytes);
                         if is_ws_protocol {
                             resp.headers_mut()
@@ -416,7 +436,13 @@ pub async fn accept(stream: Stream, opts: &WsOptions) -> Result<Stream> {
                                 .insert(http::header::SEC_WEBSOCKET_PROTOCOL, raw_val.clone());
                         }
                     }
-                    Some(Err(_)) | None => {
+                    Some(Err(EarlyDataError::ExceedsLimit)) => {
+                        return Err(reject_response(
+                            StatusCode::BAD_REQUEST,
+                            "early data exceeds limit",
+                        ));
+                    }
+                    Some(Err(EarlyDataError::InvalidBase64)) | None => {
                         if !is_ws_protocol {
                             return Err(reject_response(
                                 StatusCode::BAD_REQUEST,
@@ -560,6 +586,8 @@ struct ReadyWs<S> {
     pending_pong: Option<Vec<u8>>,
     tx_buf: Vec<u8>,
     tx_pos: usize,
+    tx_needs_flush: bool,
+    read_io_waker: Option<Waker>,
     writer_waiting: bool,
     close_queued: bool,
     write_closed: bool,
@@ -585,6 +613,8 @@ impl<S> ReadyWs<S> {
             pending_pong: None,
             tx_buf: Vec::new(),
             tx_pos: 0,
+            tx_needs_flush: false,
+            read_io_waker: None,
             writer_waiting: false,
             close_queued: false,
             write_closed: false,
@@ -710,6 +740,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReadyWs<S> {
                 }
                 Poll::Ready(Ok(n)) => {
                     self.tx_pos += n;
+                    self.tx_needs_flush = true;
                 }
             }
         }
@@ -723,13 +754,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReadyWs<S> {
         ready!(self.poll_drain_tx_buf(cx))?;
         match Pin::new(&mut self.io).poll_flush(cx) {
             Poll::Pending => {
+                self.tx_needs_flush = true;
                 self.writer_waiting = true;
                 Poll::Pending
             }
             Poll::Ready(res) => {
+                self.tx_needs_flush = false;
                 self.writer_waiting = false;
                 Poll::Ready(res)
             }
+        }
+    }
+
+    fn register_read_waker(&mut self, waker: &Waker) {
+        match &mut self.read_io_waker {
+            Some(existing) if existing.will_wake(waker) => {}
+            slot => *slot = Some(waker.clone()),
         }
     }
 
@@ -747,17 +787,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReadyWs<S> {
             self.tx_pos = 0;
             append_frame(&mut self.tx_buf, self.role, OP_PONG, &pong);
         }
-        if self.tx_pos < self.tx_buf.len() {
-            while self.tx_pos < self.tx_buf.len() {
-                match Pin::new(&mut self.io).poll_write(cx, &self.tx_buf[self.tx_pos..]) {
-                    Poll::Ready(Ok(n)) if n > 0 => self.tx_pos += n,
-                    Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    _ => return,
+        while self.tx_pos < self.tx_buf.len() {
+            match Pin::new(&mut self.io).poll_write(cx, &self.tx_buf[self.tx_pos..]) {
+                Poll::Ready(Ok(n)) if n > 0 => {
+                    self.tx_pos += n;
+                    self.tx_needs_flush = true;
                 }
+                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
+                _ => return,
             }
+        }
+        if !self.tx_buf.is_empty() {
             self.tx_buf.clear();
             self.tx_pos = 0;
-            let _ = Pin::new(&mut self.io).poll_flush(cx);
+        }
+        if self.tx_needs_flush
+            && let Poll::Ready(_) = Pin::new(&mut self.io).poll_flush(cx)
+        {
+            self.tx_needs_flush = false;
         }
     }
 
@@ -773,6 +820,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReadyWs<S> {
     }
 
     fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let poll = self.poll_read_inner(cx, buf);
+        if poll.is_pending() {
+            self.register_read_waker(cx.waker());
+        }
+        poll
+    }
+
+    fn poll_read_inner(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -876,7 +935,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReadyWs<S> {
                                     "invalid 1-byte WebSocket close payload",
                                 )));
                             }
-                            let echo_code = if payload.len() >= 2 {
+                            let truncated = self.rx_in_fragment;
+                            let echo_code = if truncated {
+                                1002
+                            } else if payload.len() >= 2 {
                                 let code = u16::from_be_bytes([payload[0], payload[1]]);
                                 if is_valid_wire_close_code(code)
                                     && std::str::from_utf8(&payload[2..]).is_ok()
@@ -892,6 +954,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReadyWs<S> {
                             self.peer_close_code = Some(echo_code);
                             if self.write_closed && !self.writer_waiting {
                                 let _ = Pin::new(&mut self.io).poll_shutdown(cx);
+                            }
+                            if truncated {
+                                return Poll::Ready(Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "WebSocket closed mid fragmented message",
+                                )));
                             }
                             return Poll::Ready(Ok(()));
                         }
@@ -996,15 +1064,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ReadyWs<S> {
                 }
                 Poll::Ready(Ok(written)) => {
                     self.tx_pos += written;
+                    self.tx_needs_flush = true;
                 }
             }
         }
         if self.tx_pos == self.tx_buf.len() {
             self.tx_buf.clear();
             self.tx_pos = 0;
-            if let Poll::Ready(Err(e)) = Pin::new(&mut self.io).poll_flush(cx) {
-                return Poll::Ready(Err(e));
+            match Pin::new(&mut self.io).poll_flush(cx) {
+                Poll::Ready(Ok(())) => self.tx_needs_flush = false,
+                Poll::Ready(Err(e)) => {
+                    self.tx_needs_flush = false;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => self.tx_needs_flush = true,
             }
+        }
+        if (self.tx_pos < self.tx_buf.len() || self.tx_needs_flush)
+            && let Some(waker) = self.read_io_waker.take()
+        {
+            waker.wake();
         }
         Poll::Ready(Ok(n))
     }
@@ -1591,5 +1670,282 @@ mod tests {
         assert_eq!(out, b"hello!");
         client_ws.shutdown().await.unwrap();
         server_task.await.unwrap();
+    }
+
+    struct GatedIo<S> {
+        inner: S,
+        state: Arc<Mutex<GateState>>,
+    }
+
+    struct GateState {
+        allow_write: bool,
+        allow_flush: bool,
+        write_waker: Option<Waker>,
+    }
+
+    impl<S> GatedIo<S> {
+        fn new(inner: S) -> (Self, Arc<Mutex<GateState>>) {
+            let state = Arc::new(Mutex::new(GateState {
+                allow_write: true,
+                allow_flush: true,
+                write_waker: None,
+            }));
+            (
+                Self {
+                    inner,
+                    state: Arc::clone(&state),
+                },
+                state,
+            )
+        }
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for GatedIo<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for GatedIo<S> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            {
+                let mut g = self.state.lock().unwrap();
+                if !g.allow_write {
+                    g.write_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            {
+                let mut g = self.state.lock().unwrap();
+                if !g.allow_flush {
+                    g.write_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn split_reader_drives_buffered_write_and_flush() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let opts = WsConfig::default().validate().unwrap();
+        let c_opts = opts.clone();
+
+        let client_task = tokio::spawn(async move {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut ws = connect(Box::new(tcp), "example.com".to_owned(), &c_opts)
+                .await
+                .unwrap();
+            let mut req = [0u8; 15];
+            ws.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req, b"request-payload");
+            ws.write_all(b"reply-ok").await.unwrap();
+            ws.shutdown().await.unwrap();
+        });
+
+        let (s_tcp, _) = listener.accept().await.unwrap();
+        let (gated, gate) = GatedIo::new(s_tcp);
+        let ws = accept(Box::new(gated), &opts).await.unwrap();
+        {
+            let mut g = gate.lock().unwrap();
+            g.allow_write = false;
+            g.allow_flush = false;
+        }
+
+        let (mut reader, mut writer) = tokio::io::split(ws);
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        let reader_task = tokio::spawn(async move {
+            let mut parked_tx = Some(parked_tx);
+            let mut reply = [0u8; 8];
+            let mut pos = 0usize;
+            std::future::poll_fn(|cx| {
+                while pos < reply.len() {
+                    let mut rbuf = ReadBuf::new(&mut reply[pos..]);
+                    match Pin::new(&mut reader).poll_read(cx, &mut rbuf) {
+                        Poll::Ready(Ok(())) => {
+                            let n = rbuf.filled().len();
+                            assert!(n > 0, "unexpected EOF");
+                            pos += n;
+                        }
+                        Poll::Ready(Err(e)) => panic!("read failed: {e}"),
+                        Poll::Pending => {
+                            if let Some(tx) = parked_tx.take() {
+                                let _ = tx.send(());
+                            }
+                            return Poll::Pending;
+                        }
+                    }
+                }
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(&reply, b"reply-ok");
+            let _ = done_tx.send(());
+            reader
+        });
+
+        // Wait until reader is parked on poll_read before writer buffers a frame.
+        parked_rx.await.unwrap();
+
+        let writer_task = tokio::spawn(async move {
+            writer.write_all(b"request-payload").await.unwrap();
+            // Writer stays idle until reader receives the peer's reply.
+            done_rx.await.unwrap();
+            writer
+        });
+
+        tokio::task::yield_now().await;
+        {
+            let mut g = gate.lock().unwrap();
+            g.allow_write = true;
+            if let Some(w) = g.write_waker.take() {
+                w.wake();
+            }
+        }
+        tokio::task::yield_now().await;
+        {
+            let mut g = gate.lock().unwrap();
+            g.allow_flush = true;
+            if let Some(w) = g.write_waker.take() {
+                w.wake();
+            }
+        }
+
+        let reader = tokio::time::timeout(std::time::Duration::from_secs(2), reader_task)
+            .await
+            .expect("split reader did not flush buffered frame")
+            .unwrap();
+        let writer = writer_task.await.unwrap();
+        let mut ws = reader.unsplit(writer);
+        ws.shutdown().await.unwrap();
+        client_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_mid_fragment_is_an_error_for_the_reader() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let opts = WsConfig::default().validate().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = accept(Box::new(tcp), &opts).await.unwrap();
+            let mut out = Vec::new();
+            ws.read_to_end(&mut out).await
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = concat!(
+            "GET / HTTP/1.1\r\n",
+            "Host: example.com\r\n",
+            "Upgrade: websocket\r\n",
+            "Connection: Upgrade\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = client.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            resp.extend_from_slice(&tmp[..n]);
+        }
+
+        let mask = [0x12, 0x34, 0x56, 0x78];
+        let mut wire = Vec::new();
+        // FIN=0, OP_BINARY, masked, "part1"
+        wire.push(OP_BINARY);
+        wire.push(0x80 | 5);
+        wire.extend_from_slice(&mask);
+        let mut frag = *b"part1";
+        apply_mask(&mut frag, mask, 0);
+        wire.extend_from_slice(&frag);
+        // FIN=1, OP_CLOSE(1000), masked — no terminating continuation frame
+        wire.push(0x80 | OP_CLOSE);
+        wire.push(0x80 | 2);
+        wire.extend_from_slice(&mask);
+        let mut close_body = 1000u16.to_be_bytes();
+        apply_mask(&mut close_body, mask, 0);
+        wire.extend_from_slice(&close_body);
+        client.write_all(&wire).await.unwrap();
+        client.flush().await.unwrap();
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect_err("truncated fragmented message before Close must fail");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn malformed_early_data_padding_is_rejected() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let opts = WsConfig {
+            max_early_data: Some(64),
+            early_data_header_name: Some("X-Early-Data".to_owned()),
+            ..WsConfig::default()
+        }
+        .validate()
+        .unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            accept(Box::new(tcp), &opts).await
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = concat!(
+            "GET / HTTP/1.1\r\n",
+            "Host: example.com\r\n",
+            "Upgrade: websocket\r\n",
+            "Connection: Upgrade\r\n",
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+            "Sec-WebSocket-Version: 13\r\n",
+            "X-Early-Data: AA=BB\r\n\r\n"
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = client.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            resp.extend_from_slice(&tmp[..n]);
+        }
+        drop(client);
+
+        assert!(
+            server_task.await.unwrap().is_err(),
+            "mid-string '=' in early data must be rejected"
+        );
+        assert!(
+            resp.starts_with(b"HTTP/1.1 400"),
+            "unexpected response: {}",
+            String::from_utf8_lossy(&resp)
+        );
     }
 }

@@ -1155,20 +1155,29 @@ impl Pipe {
     fn close_read(&self) {
         self.close(true);
     }
+
+    fn is_clean_eof(&self) -> bool {
+        let p = self.lock();
+        p.write_closed && p.error.is_none() && p.buf.is_empty()
+    }
 }
 
 // --------------------------------------------------------------------- body
 
+type OnBodyDrop = Box<dyn FnOnce(bool) + Send + Sync>;
+
 struct PipeBody {
     pipe: Pipe,
-    on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+    /// Gets whether the body was sent to its end.
+    on_drop: Option<OnBodyDrop>,
 }
 
 impl Drop for PipeBody {
     fn drop(&mut self) {
+        let clean = self.pipe.is_clean_eof();
         self.pipe.close_read();
         if let Some(f) = self.on_drop.take() {
-            f();
+            f(clean);
         }
     }
 }
@@ -2074,12 +2083,70 @@ impl Drop for Reorder {
     }
 }
 
+struct ByteGuard {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl ByteGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        Self { counter, bytes: 0 }
+    }
+
+    fn try_add(&mut self, n: usize, limit: usize) -> bool {
+        let prev = self.counter.fetch_add(n, Ordering::Relaxed);
+        self.bytes += n;
+        prev.saturating_add(n) <= limit
+    }
+}
+
+impl Drop for ByteGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 struct Session {
     upload: Pipe,
     order: tokio::sync::Mutex<Reorder>,
+    reaper: Mutex<Option<tokio::task::AbortHandle>>,
     has_stream: AtomicBool,
     /// Only changed under the `Sessions` lock.
     connected: AtomicBool,
+    closed: AtomicBool,
+    done: tokio::sync::Notify,
+}
+
+impl Session {
+    fn stop_reaper(&self) {
+        if let Some(handle) = self.reaper.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            handle.abort();
+        }
+    }
+
+    async fn cancelled(&self) {
+        let notified = self.done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+struct SessionGuard {
+    server: Arc<Server>,
+    id: String,
+    session: Arc<Session>,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.server.remove(&self.id, &self.session);
+    }
 }
 
 #[derive(Default)]
@@ -2110,6 +2177,7 @@ pub struct Server {
     settings: Settings,
     sessions: Mutex<Sessions>,
     pending_bytes: Arc<AtomicUsize>,
+    in_flight_bytes: Arc<AtomicUsize>,
 }
 
 fn respond(status: StatusCode, headers: HeaderMap, body: XBody) -> Response<XBody> {
@@ -2135,6 +2203,7 @@ impl Server {
             settings,
             sessions: Mutex::new(Sessions::default()),
             pending_bytes: Arc::new(AtomicUsize::new(0)),
+            in_flight_bytes: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -2143,6 +2212,7 @@ impl Server {
     }
 
     fn remove(&self, id: &str, session: &Arc<Session>) {
+        let mut was_connected = session.connected.load(Ordering::Relaxed);
         let mut sessions = self.sessions();
         if sessions
             .live
@@ -2150,7 +2220,8 @@ impl Server {
             .is_some_and(|s| Arc::ptr_eq(s, session))
         {
             sessions.live.remove(id);
-            if !session.connected.load(Ordering::Relaxed) {
+            was_connected = session.connected.load(Ordering::Relaxed);
+            if !was_connected {
                 sessions.waiting -= 1;
             }
             let now = Instant::now();
@@ -2160,9 +2231,16 @@ impl Server {
             sessions.forget_old(now);
         }
         drop(sessions);
-        session.upload.close_write();
-        // A request holding the lock is blocked on the pipe that was just
-        // closed and drops the buffered packets itself.
+        session.stop_reaper();
+        session.closed.store(true, Ordering::Release);
+        session.done.notify_waiters();
+        if was_connected {
+            session.upload.close_write();
+        } else {
+            session.upload.close_read();
+        }
+        // A request holding the lock notices the end of the session and drops
+        // the buffered packets itself.
         if let Ok(mut order) = session.order.try_lock() {
             order.kill();
         }
@@ -2181,6 +2259,8 @@ impl Server {
             return false;
         }
         sessions.waiting -= 1;
+        drop(sessions);
+        session.stop_reaper();
         true
     }
 
@@ -2209,22 +2289,33 @@ impl Server {
                 total: self.pending_bytes.clone(),
                 dead: false,
             }),
+            reaper: Mutex::new(None),
             has_stream: AtomicBool::new(false),
             connected: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            done: tokio::sync::Notify::new(),
         });
         sessions.live.insert(id.to_owned(), session.clone());
         sessions.waiting += 1;
         drop(sessions);
         // Uploads without a download GET are reaped after the TTL.
-        let (server, id, reaped) = (Arc::downgrade(self), id.to_owned(), session.clone());
-        tokio::spawn(async move {
+        let (server, id, reaped) = (
+            Arc::downgrade(self),
+            id.to_owned(),
+            Arc::downgrade(&session),
+        );
+        let task = tokio::spawn(async move {
             tokio::time::sleep(SESSION_TTL).await;
-            if !reaped.connected.load(Ordering::Relaxed)
-                && let Some(server) = server.upgrade()
+            if let (Some(server), Some(reaped)) = (server.upgrade(), reaped.upgrade())
+                && !reaped.connected.load(Ordering::Relaxed)
             {
                 server.remove(&id, &reaped);
             }
         });
+        *session.reaper.lock().unwrap_or_else(|e| e.into_inner()) = Some(task.abort_handle());
+        if session.connected.load(Ordering::Relaxed) || session.closed.load(Ordering::Acquire) {
+            session.stop_reaper();
+        }
         Ok(session)
     }
 
@@ -2389,9 +2480,28 @@ impl Server {
         let seq = meta(s.seq_place, &s.seq_key);
 
         let allows = |mode: Mode| s.mode == Mode::Auto || s.mode == mode;
-        if session_id.is_empty() && !allows(Mode::StreamOne) && s.mode != Mode::StreamUp {
-            return respond(StatusCode::BAD_REQUEST, headers, XBody::Empty);
+        let uplink = method != Method::GET || !seq.is_empty();
+        if session_id.is_empty() {
+            if !allows(Mode::StreamOne) && s.mode != Mode::StreamUp {
+                return respond(StatusCode::BAD_REQUEST, headers, XBody::Empty);
+            }
+        } else if uplink {
+            if seq.is_empty() {
+                if !allows(Mode::StreamUp) {
+                    return respond(StatusCode::BAD_REQUEST, headers, XBody::Empty);
+                }
+            } else if !allows(Mode::PacketUp) {
+                return respond(StatusCode::BAD_REQUEST, headers, XBody::Empty);
+            }
         }
+        let parsed_seq = if uplink && !session_id.is_empty() && !seq.is_empty() {
+            let Ok(n) = seq.parse::<u64>() else {
+                return respond(StatusCode::INTERNAL_SERVER_ERROR, headers, XBody::Empty);
+            };
+            Some(n)
+        } else {
+            None
+        };
         let session = if session_id.is_empty() {
             None
         } else {
@@ -2400,15 +2510,11 @@ impl Server {
                 Err(status) => return respond(status, headers, XBody::Empty),
             }
         };
-        let uplink = method != Method::GET || !seq.is_empty();
         let no_store = HeaderValue::from_static("no-store");
 
         if let (true, Some(session)) = (uplink, &session) {
             if seq.is_empty() {
                 // stream-up
-                if !allows(Mode::StreamUp) {
-                    return respond(StatusCode::BAD_REQUEST, headers, XBody::Empty);
-                }
                 if session.has_stream.swap(true, Ordering::Relaxed) {
                     return respond(StatusCode::CONFLICT, headers, XBody::Empty);
                 }
@@ -2449,6 +2555,7 @@ impl Server {
                         }
                     };
                     tokio::select! {
+                        () = session.cancelled() => {}
                         _ = padding => {}
                         _ = upload => {}
                     }
@@ -2459,8 +2566,12 @@ impl Server {
             }
 
             // packet-up
-            if !allows(Mode::PacketUp) {
-                return respond(StatusCode::BAD_REQUEST, headers, XBody::Empty);
+            let Some(seq) = parsed_seq else {
+                return respond(StatusCode::INTERNAL_SERVER_ERROR, headers, XBody::Empty);
+            };
+            if session.has_stream.load(Ordering::Relaxed) || session.closed.load(Ordering::Acquire)
+            {
+                return respond(StatusCode::INTERNAL_SERVER_ERROR, headers, XBody::Empty);
             }
             let max = s.max_post.to.max(0) as usize;
             let decode = |chunks: String| {
@@ -2468,7 +2579,30 @@ impl Server {
                     .decode(chunks)
                     .ok()
             };
+            let mut in_flight = ByteGuard::new(self.in_flight_bytes.clone());
             let mut payload = Vec::new();
+            let append_payload = |data: &[u8],
+                                  payload: &mut Vec<u8>,
+                                  guard: &mut ByteGuard|
+             -> Result<(), StatusCode> {
+                if payload.len().saturating_add(data.len()) > max {
+                    tracing::debug!(
+                        max,
+                        "xhttp upload exceeds sc-max-each-post-bytes; raise it on the server"
+                    );
+                    session.upload.fail("xhttp upload packet too large");
+                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                // Without a download nobody has authenticated or reads the upload yet.
+                if !session.connected.load(Ordering::Relaxed)
+                    && !guard.try_add(data.len(), MAX_PENDING_BYTES)
+                {
+                    session.upload.fail("xhttp upload buffer limit exceeded");
+                    return Err(StatusCode::TOO_MANY_REQUESTS);
+                }
+                payload.extend_from_slice(data);
+                Ok(())
+            };
             if matches!(s.data_place, Place::Auto | Place::Header) {
                 let mut chunks = String::new();
                 for index in 0.. {
@@ -2479,7 +2613,11 @@ impl Server {
                     chunks.push_str(chunk);
                 }
                 match decode(chunks) {
-                    Some(data) => payload.extend_from_slice(&data),
+                    Some(data) => {
+                        if let Err(status) = append_payload(&data, &mut payload, &mut in_flight) {
+                            return respond(status, headers, XBody::Empty);
+                        }
+                    }
                     None => return respond(StatusCode::BAD_REQUEST, headers, XBody::Empty),
                 }
             }
@@ -2492,7 +2630,11 @@ impl Server {
                     }
                 }
                 match decode(chunks) {
-                    Some(data) => payload.extend_from_slice(&data),
+                    Some(data) => {
+                        if let Err(status) = append_payload(&data, &mut payload, &mut in_flight) {
+                            return respond(status, headers, XBody::Empty);
+                        }
+                    }
                     None => return respond(StatusCode::BAD_REQUEST, headers, XBody::Empty),
                 }
             }
@@ -2503,7 +2645,20 @@ impl Server {
                     return respond(StatusCode::PAYLOAD_TOO_LARGE, headers, XBody::Empty);
                 }
                 let mut body = body;
-                while let Some(frame) = body.frame().await {
+                loop {
+                    let next = tokio::select! {
+                        () = session.cancelled() => {
+                            return respond(StatusCode::GONE, headers, XBody::Empty);
+                        }
+                        res = tokio::time::timeout(SESSION_TTL, body.frame()) => match res {
+                            Ok(frame) => frame,
+                            Err(_) => {
+                                session.upload.fail("xhttp upload packet timed out");
+                                return respond(StatusCode::REQUEST_TIMEOUT, headers, XBody::Empty);
+                            }
+                        },
+                    };
+                    let Some(frame) = next else { break };
                     let Ok(frame) = frame else {
                         // The packet is lost, which leaves a hole in the stream.
                         session.upload.fail("xhttp upload packet aborted");
@@ -2511,24 +2666,12 @@ impl Server {
                     };
                     if let Ok(data) = frame.into_data() {
                         body_len += data.len();
-                        payload.extend_from_slice(&data);
-                    }
-                    if payload.len() > max {
-                        break;
+                        if let Err(status) = append_payload(&data, &mut payload, &mut in_flight) {
+                            return respond(status, headers, XBody::Empty);
+                        }
                     }
                 }
             }
-            if payload.len() > max {
-                tracing::debug!(
-                    max,
-                    "xhttp upload exceeds sc-max-each-post-bytes; raise it on the server"
-                );
-                session.upload.fail("xhttp upload packet too large");
-                return respond(StatusCode::PAYLOAD_TOO_LARGE, headers, XBody::Empty);
-            }
-            let Ok(seq) = seq.parse::<u64>() else {
-                return respond(StatusCode::INTERNAL_SERVER_ERROR, headers, XBody::Empty);
-            };
             if session.has_stream.load(Ordering::Relaxed)
                 || !self.push(session, seq, payload.into()).await
             {
@@ -2554,25 +2697,40 @@ impl Server {
             );
         }
         let down = Pipe::new(PIPE_CAP);
-        let (source_half, on_drop): (Source, Option<Box<dyn FnOnce() + Send + Sync>>) =
-            match session {
-                Some(session) => {
-                    if !self.connect(&session_id, &session) {
-                        return respond(StatusCode::CONFLICT, headers, XBody::Empty);
-                    }
-                    let (server, id, closing) = (self.clone(), session_id, session.clone());
-                    (
-                        Source::Pipe(session.upload.clone()),
-                        Some(Box::new(move || server.remove(&id, &closing))),
-                    )
+        let (source_half, stream_guard, on_drop): (
+            Source,
+            Option<Box<dyn Send + Sync>>,
+            Option<OnBodyDrop>,
+        ) = match session {
+            Some(session) => {
+                if !self.connect(&session_id, &session) {
+                    return respond(StatusCode::CONFLICT, headers, XBody::Empty);
                 }
-                None => (Source::Body(body), None),
-            };
+                let guard = Box::new(SessionGuard {
+                    server: self.clone(),
+                    id: session_id.clone(),
+                    session: session.clone(),
+                });
+                let (server, id, closing) = (self.clone(), session_id, session.clone());
+                (
+                    Source::Pipe(session.upload.clone()),
+                    Some(guard),
+                    // The client may still finish a stream-up request. In packet-up
+                    // mode nothing else would tell that the client has left.
+                    Some(Box::new(move |clean| {
+                        if !clean || !closing.has_stream.load(Ordering::Relaxed) {
+                            server.remove(&id, &closing);
+                        }
+                    })),
+                )
+            }
+            None => (Source::Body(body), None, None),
+        };
         on_stream(
             Box::new(XStream {
                 reader: Reader::new(source_half),
                 writer: down.clone(),
-                _guard: None,
+                _guard: stream_guard,
             }),
             source,
         );
@@ -2588,7 +2746,21 @@ impl Server {
 
     /// Queues one packet-up payload; false tears the session down.
     async fn push(&self, session: &Session, seq: u64, payload: Bytes) -> bool {
-        let mut order = session.order.lock().await;
+        /// The rest of a packet is lost if its request ends during the write.
+        struct Unfinished<'a>(Option<&'a Pipe>);
+        impl Drop for Unfinished<'_> {
+            fn drop(&mut self) {
+                if let Some(upload) = self.0 {
+                    upload.fail("xhttp upload packet aborted");
+                }
+            }
+        }
+
+        // Packets wait here while the reader is slow, which slows the client down.
+        let mut order = tokio::select! {
+            order = session.order.lock() => order,
+            () = session.cancelled() => return false,
+        };
         if order.dead {
             return false;
         }
@@ -2596,7 +2768,13 @@ impl Server {
             order.insert(seq, payload);
         }
         while let Some(data) = order.pop_next() {
-            if session.upload.write_all(&data).await.is_err() {
+            let mut unfinished = Unfinished(Some(&session.upload));
+            let written = tokio::select! {
+                written = session.upload.write_all(&data) => written.is_ok(),
+                () = session.cancelled() => false,
+            };
+            unfinished.0 = None;
+            if !written {
                 order.kill();
                 return false;
             }
@@ -3160,5 +3338,406 @@ mod tests {
         assert!(HttpVersion::H2.check_alpn(Some(b"http/1.1")).is_err());
         assert!(HttpVersion::H1.check_alpn(Some(b"http/1.1")).is_ok());
         assert!(HttpVersion::H1.check_alpn(Some(b"h2")).is_err());
+    }
+
+    async fn serve_with_handle(
+        config: serde_json::Value,
+        on_stream: OnStream,
+    ) -> Result<(u16, Arc<Server>)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = Server::new(settings(config)?);
+        let runner = server.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, source)) = listener.accept().await {
+                let (runner, on_stream) = (runner.clone(), on_stream.clone());
+                tokio::spawn(async move {
+                    let _ = runner.serve(Box::new(stream), source, on_stream).await;
+                });
+            }
+        });
+        Ok((port, server))
+    }
+
+    #[tokio::test]
+    async fn rejected_uplinks_do_not_create_waiting_sessions() -> Result<()> {
+        use serde_json::json;
+        async fn read_head(tcp: &mut tokio::net::TcpStream) -> Result<Vec<u8>> {
+            let mut out = Vec::new();
+            let mut tmp = [0u8; 512];
+            while !out.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = tcp.read(&mut tmp).await?;
+                ensure!(n > 0, "unexpected EOF reading HTTP response");
+                out.extend_from_slice(&tmp[..n]);
+            }
+            Ok(out)
+        }
+
+        let pad = format!("x_padding={}", "X".repeat(200));
+        let on_stream: OnStream = Arc::new(|_, _| {});
+        let (port, server) =
+            serve_with_handle(json!({ "path": "/xh", "mode": "packet-up" }), on_stream).await?;
+
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        for i in 0..(MAX_WAITING_SESSIONS / 2) {
+            let req =
+                format!("POST /xh/mode-{i}?{pad} HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n");
+            tcp.write_all(req.as_bytes()).await?;
+            let head = read_head(&mut tcp).await?;
+            ensure!(
+                head.starts_with(b"HTTP/1.1 400"),
+                "unexpected status: {}",
+                String::from_utf8_lossy(&head)
+            );
+        }
+        for i in 0..(MAX_WAITING_SESSIONS / 2) {
+            let req = format!(
+                "POST /xh/seq-{i}/nan?{pad} HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\nabcd"
+            );
+            tcp.write_all(req.as_bytes()).await?;
+            let head = read_head(&mut tcp).await?;
+            ensure!(
+                head.starts_with(b"HTTP/1.1 500") || head.starts_with(b"HTTP/1.1 400"),
+                "unexpected status: {}",
+                String::from_utf8_lossy(&head)
+            );
+        }
+
+        {
+            let state = server.sessions();
+            assert_eq!(state.live.len(), 0);
+            assert_eq!(state.waiting, 0);
+        }
+
+        let valid =
+            format!("POST /xh/good/0?{pad} HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nok");
+        tcp.write_all(valid.as_bytes()).await?;
+        let head = read_head(&mut tcp).await?;
+        ensure!(
+            head.starts_with(b"HTTP/1.1 200"),
+            "valid session blocked: {}",
+            String::from_utf8_lossy(&head)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ending_session_stops_open_uplinks() -> Result<()> {
+        use serde_json::json;
+        let pad = format!("x_padding={}", "X".repeat(200));
+        let on_stream: OnStream = Arc::new(|stream, _| {
+            tokio::spawn(async move {
+                let (mut r, mut w) = tokio::io::split(stream);
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+        });
+        let (port, server) = serve_with_handle(json!({ "path": "/xh" }), on_stream).await?;
+
+        // 1. Both sides disconnect abruptly: live sessions drop to 0.
+        let down_both = raw_request(
+            port,
+            format!("GET /xh/s-both?{pad} HTTP/1.1\r\nHost: a\r\n\r\n"),
+        )
+        .await?;
+        let up_both = raw_request(
+            port,
+            format!(
+                "POST /xh/s-both?{pad} HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 2\r\nhi\r\n"
+            ),
+        )
+        .await?;
+        while !server.sessions().live.contains_key("s-both") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop((down_both, up_both));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !server.sessions().live.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("full disconnect did not reclaim session")?;
+
+        // 2. Download disconnects while stream-up POST remains open and idle.
+        let down_su = raw_request(
+            port,
+            format!("GET /xh/s-stream?{pad} HTTP/1.1\r\nHost: a\r\n\r\n"),
+        )
+        .await?;
+        let mut up_su = raw_request(
+            port,
+            format!(
+                "POST /xh/s-stream?{pad} HTTP/1.1\r\nHost: a\r\nReferer: http://a/?{pad}\r\n\
+                 Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n"
+            ),
+        )
+        .await?;
+        let weak_su = loop {
+            if let Some(s) = server.sessions().live.get("s-stream").filter(|s| {
+                s.connected.load(Ordering::Relaxed) && s.has_stream.load(Ordering::Relaxed)
+            }) {
+                break Arc::downgrade(s);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        drop(down_su);
+        let mut su_resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), up_su.read_to_end(&mut su_resp))
+            .await
+            .context("stream-up response stayed open after session ended")??;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while weak_su.strong_count() != 0 || !server.sessions().live.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("stream-up session reference leaked")?;
+
+        // 3. Download disconnects while a packet-up POST body stopped halfway.
+        let down_pkt = raw_request(
+            port,
+            format!("GET /xh/s-half?{pad} HTTP/1.1\r\nHost: a\r\n\r\n"),
+        )
+        .await?;
+        let _up_pkt = raw_request(
+            port,
+            format!(
+                "POST /xh/s-half/0?{pad} HTTP/1.1\r\nHost: a\r\nContent-Length: 100\r\n\r\n\
+                 0123456789"
+            ),
+        )
+        .await?;
+        let weak_pkt = loop {
+            if let Some(s) = server
+                .sessions()
+                .live
+                .get("s-half")
+                .filter(|s| s.connected.load(Ordering::Relaxed))
+            {
+                break Arc::downgrade(s);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(down_pkt);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while weak_pkt.strong_count() != 0 || !server.sessions().live.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("half-sent packet-up request stayed pinned after session ended")?;
+        assert_eq!(server.sessions().live.len(), 0);
+        assert_eq!(server.sessions().waiting, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uploads_without_a_download_cannot_fill_the_memory() -> Result<()> {
+        use serde_json::json;
+        const POST: usize = 1_000_000;
+        let pad = format!("x_padding={}", "X".repeat(200));
+        let on_stream: OnStream = Arc::new(|_, _| {});
+        let config = json!({ "path": "/xh", "mode": "packet-up" });
+        let (port, _server) = serve_with_handle(config, on_stream).await?;
+        let body = Arc::new(vec![b'a'; POST]);
+        let mut posts = tokio::task::JoinSet::new();
+        // Nobody reads, so the first packet already fills the pipe.
+        for seq in 0..MAX_PENDING_BYTES / POST + 4 {
+            let (pad, body) = (pad.clone(), body.clone());
+            posts.spawn(async move {
+                let head = format!(
+                    "POST /xh/s/{seq}?{pad} HTTP/1.1\r\nHost: a\r\n\
+                     Content-Length: {POST}\r\nConnection: close\r\n\r\n"
+                );
+                let mut tcp = raw_request(port, head).await?;
+                // The server may answer before it has read everything.
+                let _ = tcp.write_all(&body).await;
+                let mut answer = Vec::new();
+                let _ = tcp.read_to_end(&mut answer).await;
+                anyhow::Ok(answer.starts_with(b"HTTP/1.1 200"))
+            });
+        }
+        let answers = tokio::time::timeout(Duration::from_secs(10), posts.join_all())
+            .await
+            .context("the packets are kept without a limit")?;
+        for accepted in answers {
+            assert!(!accepted?);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn server_half_close_allows_client_to_finish_uploading() -> Result<()> {
+        use serde_json::json;
+        for http in [HttpVersion::H1, HttpVersion::H2] {
+            for mode in ["stream-up"] {
+                let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+                let on_stream: OnStream = Arc::new(move |mut stream, _| {
+                    let done_tx = done_tx.clone();
+                    tokio::spawn(async move {
+                        let res = async {
+                            let mut start = [0; 2];
+                            stream.read_exact(&mut start).await?;
+                            stream.write_all(b"banner-first").await?;
+                            stream.shutdown().await?;
+                            let mut tail = vec![0u8; 64 * 1024];
+                            stream.read_exact(&mut tail).await?;
+                            anyhow::Ok(tail)
+                        }
+                        .await;
+                        drop(stream);
+                        let _ = done_tx.send(res);
+                    });
+                });
+                let (port, server) = serve_with_handle(json!({ "path": "/xh" }), on_stream).await?;
+                let client = Client::new(
+                    ClientTarget {
+                        server: "127.0.0.1".into(),
+                        port,
+                        settings: settings(json!({
+                            "path": "/xh",
+                            "mode": mode,
+                            "sc-min-posts-interval-ms": 0
+                        }))?,
+                        tls: None,
+                        tls_server_name: None,
+                        http,
+                    },
+                    None,
+                );
+                let mut stream = client.open(Arc::new(Tcp)).await?;
+                stream.write_all(b"hi").await?;
+                let mut banner = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut banner))
+                    .await
+                    .with_context(|| format!("{http:?} {mode} read banner"))??;
+                assert_eq!(banner, b"banner-first");
+
+                let payload = vec![0x5au8; 64 * 1024];
+                stream
+                    .write_all(&payload)
+                    .await
+                    .with_context(|| format!("{http:?} {mode} write tail"))?;
+                stream.shutdown().await?;
+
+                let got = tokio::time::timeout(Duration::from_secs(5), done_rx.recv())
+                    .await
+                    .with_context(|| format!("{http:?} {mode} server recv"))?
+                    .context("missing server result")??;
+                assert_eq!(got, payload);
+                drop(stream);
+
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !server.sessions().live.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .with_context(|| format!("{http:?} {mode} session cleanup"))?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_slow_reader_slows_a_packet_upload_down_without_breaking_it() -> Result<()> {
+        use serde_json::json;
+        for http in [HttpVersion::H1, HttpVersion::H2] {
+            let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+            let on_stream: OnStream = Arc::new(move |mut stream, _| {
+                let done_tx = done_tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    let mut total = 0;
+                    let mut buf = vec![0; 64 * 1024];
+                    let result = loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) => break Ok(total),
+                            Ok(n) => total += n,
+                            Err(error) => break Err((total, error)),
+                        }
+                        if total == 8 << 20 {
+                            break Ok(total);
+                        }
+                    };
+                    let _ = done_tx.send(result);
+                    std::future::pending::<()>().await;
+                });
+            });
+            let (port, _server) = serve_with_handle(json!({ "path": "/xh" }), on_stream).await?;
+            let client = Client::new(
+                ClientTarget {
+                    server: "127.0.0.1".into(),
+                    port,
+                    settings: settings(json!({
+                        "path": "/xh",
+                        "mode": "packet-up",
+                        "sc-max-each-post-bytes": 100000,
+                        "sc-min-posts-interval-ms": 1
+                    }))?,
+                    tls: None,
+                    tls_server_name: None,
+                    http,
+                },
+                None,
+            );
+            let mut stream = client.open(Arc::new(Tcp)).await?;
+            let sent = stream.write_all(&vec![7; 8 << 20]).await;
+            let got = tokio::time::timeout(Duration::from_secs(10), done_rx.recv()).await?;
+            sent?;
+            assert!(
+                matches!(got, Some(Ok(total)) if total == 8 << 20),
+                "{http:?} {got:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_after_the_answer_ends_its_session() -> Result<()> {
+        use serde_json::json;
+        for http in [HttpVersion::H1, HttpVersion::H2] {
+            for mode in ["packet-up", "stream-up"] {
+                // Like a relay: the target has closed, and the rest of the upload is still read.
+                let on_stream: OnStream = Arc::new(|mut stream, _| {
+                    tokio::spawn(async move {
+                        let mut request = [0; 5];
+                        stream.read_exact(&mut request).await?;
+                        stream.write_all(b"answer").await?;
+                        stream.shutdown().await?;
+                        let mut rest = Vec::new();
+                        stream.read_to_end(&mut rest).await
+                    });
+                });
+                let (port, server) = serve_with_handle(json!({ "path": "/xh" }), on_stream).await?;
+                let client = Client::new(
+                    ClientTarget {
+                        server: "127.0.0.1".into(),
+                        port,
+                        settings: settings(json!({ "path": "/xh", "mode": mode }))?,
+                        tls: None,
+                        tls_server_name: None,
+                        http,
+                    },
+                    None,
+                );
+                let mut stream = client.open(Arc::new(Tcp)).await?;
+                stream.write_all(b"hello").await?;
+                let mut answer = Vec::new();
+                stream.read_to_end(&mut answer).await?;
+                assert_eq!(answer, b"answer");
+                drop(stream);
+                let ended = tokio::time::timeout(Duration::from_secs(5), async {
+                    while !server.sessions().live.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                assert!(ended.is_ok(), "{http:?} {mode}");
+            }
+        }
+        Ok(())
     }
 }
