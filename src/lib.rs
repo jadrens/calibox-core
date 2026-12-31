@@ -494,11 +494,6 @@ impl Runtime {
             "update sources of the core and the dashboard are fixed at startup"
         );
         upgrade::validate(&cfg.config.updates)?;
-        #[cfg(target_os = "macos")]
-        ensure!(
-            cfg.proxy.system_proxy.is_none(),
-            "unsupported system proxy platform"
-        );
         let inherited_tun_mode = self.vpn.is_some()
             || cfg
                 .proxy
