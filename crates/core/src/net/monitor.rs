@@ -232,11 +232,13 @@ mod monitor {
         const IDLE_POLL_MS: libc::c_int = 2000;
         const SUSPEND_JUMP_MS: i64 = 5000;
 
+        type RouteKey = (i32, u32, u8, Option<IpAddr>, Option<IpAddr>);
+
         #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
         pub(super) struct PhysicalFingerprint {
             links: BTreeMap<u32, i32>,
             addrs: BTreeSet<(u32, IpAddr, u8)>,
-            routes: BTreeSet<(i32, u32, u8, Option<IpAddr>, Option<IpAddr>)>,
+            routes: BTreeSet<RouteKey>,
         }
 
         pub(super) fn is_virtual_tun_name(name: &str) -> bool {
@@ -329,9 +331,7 @@ mod monitor {
             }
         }
 
-        fn dump_routes(
-            links: &BTreeMap<u32, i32>,
-        ) -> BTreeSet<(i32, u32, u8, Option<IpAddr>, Option<IpAddr>)> {
+        fn dump_routes(links: &BTreeMap<u32, i32>) -> BTreeSet<RouteKey> {
             let mut out = BTreeSet::new();
             let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_DUMP2, 0];
             let mut len: usize = 0;
@@ -529,9 +529,9 @@ mod monitor {
             };
             // SAFETY: valid writable timespec pointer.
             if unsafe { libc::clock_gettime(clock_id, &mut ts) } == 0 {
-                (ts.tv_sec as i64)
+                ts.tv_sec
                     .saturating_mul(1000)
-                    .saturating_add((ts.tv_nsec as i64) / 1_000_000)
+                    .saturating_add(ts.tv_nsec / 1_000_000)
             } else {
                 0
             }

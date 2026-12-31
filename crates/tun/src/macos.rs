@@ -708,7 +708,8 @@ impl DnsGuard {
             snapshots: Mutex::new(Vec::new()),
         };
         guard.apply_services(services);
-        (!guard.snapshots.lock().is_empty()).then_some(guard)
+        let has_any = !guard.snapshots.lock().is_empty();
+        has_any.then_some(guard)
     }
 
     fn apply_services(&self, services: Vec<String>) {
