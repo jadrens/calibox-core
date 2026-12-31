@@ -367,6 +367,8 @@ pub struct StreamState {
 
     // Cached config limits
     pub stream_window: u64,
+    /// How far the window grows for a reader that keeps up.
+    pub stream_top: u64,
     pub send_buffer: usize,
 }
 
@@ -375,6 +377,7 @@ impl StreamState {
         addr: String,
         peer_window: u64,
         stream_window: u64,
+        stream_top: u64,
         conn_window: u64,
         send_buffer: usize,
     ) -> Self {
@@ -418,6 +421,7 @@ impl StreamState {
             write_waker: None,
             dg_waker: None,
             stream_window,
+            stream_top,
             send_buffer,
         }
     }
@@ -494,7 +498,7 @@ impl StreamState {
     }
 
     /// Dynamic per-stream receive window: `4 * reader_rate * rtt` (+ step margin),
-    /// clamped to `[first_flight, stream_window]`.
+    /// clamped to `[first_flight, stream_top]`.
     pub fn window(&self, max_packet: usize) -> u64 {
         if self.took_at.is_none() {
             return self.stream_window;
@@ -502,7 +506,7 @@ impl StreamState {
         let mut w = self.pace.saturating_mul(4);
         w = w.saturating_add(w / (WINDOW_STEP - 1));
         let floor = (cc::FIRST_WINDOW as u64).saturating_mul(max_packet as u64);
-        w.max(floor).min(self.stream_window)
+        w.max(floor).min(self.stream_top)
     }
 
     pub fn reader_pace(&mut self, now: Instant, rtt: Duration) {
@@ -510,7 +514,8 @@ impl StreamState {
             return;
         }
         let Some(took_at) = self.took_at else {
-            self.pace = self.stream_window;
+            // What the window that it began with is right for.
+            self.pace = self.stream_window / (4 * WINDOW_STEP) * (WINDOW_STEP - 1);
             self.took = self.consumed;
             self.took_at = Some(now);
             return;
@@ -593,6 +598,7 @@ impl StreamInner {
         addr: String,
         peer_window: u64,
         stream_window: u64,
+        stream_top: u64,
         conn_window: u64,
         send_buffer: usize,
     ) -> Self {
@@ -604,6 +610,7 @@ impl StreamInner {
                 addr,
                 peer_window,
                 stream_window,
+                stream_top,
                 conn_window,
                 send_buffer,
             )),

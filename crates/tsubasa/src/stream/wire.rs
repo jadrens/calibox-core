@@ -25,6 +25,8 @@ pub const F_SEEN: u8 = 0x0C;
 pub const F_TALLY: u8 = 0x0D;
 pub const F_WINDOWS: u8 = 0x0E;
 pub const F_GONE: u8 = 0x0F;
+/// Goes behind a `TALLY`, to peers that read it (`CAP_DATAGRAM_STRIPES`, `CAP_312`).
+pub const F_AGAIN: u8 = 0x12;
 
 pub const FLAG_FIN: u8 = 0x01;
 

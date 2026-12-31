@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use calibox_transport::udp::Association;
 use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use calibox_tsubasa::cc::{Ack, Estimator};
-use calibox_tsubasa::stream::{Config as StreamConfig, StreamConn};
+use calibox_tsubasa::stream::{Config as StreamConfig, PeerReads, StreamConn};
 use calibox_tsubasa::{Inbound, Outbound, Proxy, prepare_with_interface};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -164,6 +164,7 @@ async fn run_lossy_transfer(loss_prob: f64, one_way_delay: Duration, payload_byt
         path: Arc::new(move || client_est_cb.clone()),
         reporting: None,
         max_packet: Arc::new(|| 1200),
+        peer_reads: Arc::new(PeerReads::default),
         stream_window: 0,
         conn_window: 0,
         send_buffer: 0,
@@ -189,6 +190,7 @@ async fn run_lossy_transfer(loss_prob: f64, one_way_delay: Duration, payload_byt
         path: Arc::new(move || server_est_cb.clone()),
         reporting: None,
         max_packet: Arc::new(|| 1200),
+        peer_reads: Arc::new(PeerReads::default),
         stream_window: 0,
         conn_window: 0,
         send_buffer: 0,
@@ -309,6 +311,7 @@ async fn lossy_link_stream_fairness_with_paused_reader() {
         path: Arc::new(move || ce.clone()),
         reporting: None,
         max_packet: Arc::new(|| 1200),
+        peer_reads: Arc::new(PeerReads::default),
         stream_window: 0,
         conn_window: 512 * 1024, // tight conn window to exercise fairness guard
         send_buffer: 0,
@@ -334,6 +337,7 @@ async fn lossy_link_stream_fairness_with_paused_reader() {
         path: Arc::new(move || se.clone()),
         reporting: None,
         max_packet: Arc::new(|| 1200),
+        peer_reads: Arc::new(PeerReads::default),
         stream_window: 0,
         conn_window: 512 * 1024,
         send_buffer: 0,

@@ -199,6 +199,14 @@ impl Upstream {
         Ok(socket)
     }
 
+    /// Like [`Self::connect_udp_to`], for a socket that carries a whole tunnel
+    /// ([`crate::net::receive_handle`]).
+    pub fn connect_tunnel_to(&self, peer: SocketAddr, buffer: usize) -> io::Result<UdpSocket> {
+        let socket = self.open_udp(peer.is_ipv4(), buffer)?;
+        socket.connect(peer)?;
+        crate::net::tunnel_socket(socket)
+    }
+
     pub fn open_udp(&self, ipv4: bool, buffer: usize) -> io::Result<std::net::UdpSocket> {
         let socket = udp_socket_with_bind(ipv4, &self.bind)?;
         if buffer > 0 {

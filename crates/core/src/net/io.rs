@@ -470,8 +470,42 @@ pub(super) fn resolve_udp_buffer_size(configured: usize, fixed: bool, preferred:
 #[cfg(not(any(unix, windows)))]
 pub fn tune_udp_socket<S>(_socket: &S, _preferred: usize) {}
 
+/// Sets a buffer size past `net.core.{r,w}mem_max`, which takes `CAP_NET_ADMIN`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn force_buffer(sock: &socket2::SockRef<'_>, option: libc::c_int, bytes: usize) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(size) = libc::c_int::try_from(bytes) else {
+        return false;
+    };
+    // SAFETY: the socket is open for as long as `sock` borrows it, and `size` is a c_int.
+    size > 0
+        && unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                std::ptr::from_ref(&size).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        } == 0
+}
+
 #[cfg(any(unix, windows))]
 fn tune_udp_buffer_pair(sock: socket2::SockRef<'_>, recv_bytes: usize, send_bytes: usize) {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (recv_bytes, send_bytes) = {
+        let left = |bytes: usize, option| {
+            if force_buffer(&sock, option, bytes) {
+                0
+            } else {
+                bytes
+            }
+        };
+        (
+            left(recv_bytes, libc::SO_RCVBUFFORCE),
+            left(send_bytes, libc::SO_SNDBUFFORCE),
+        )
+    };
     if recv_bytes > 0 {
         for &size in &[
             recv_bytes,
