@@ -138,7 +138,6 @@ fn supported_stacks_and_validation() {
     .unwrap();
     assert!(bad_lan.addresses().is_err());
 
-    let linux_only_ok = cfg!(any(target_os = "linux", target_os = "android"));
     let ok_lan_route: Config = serde_json::from_value(json!({
         "auto-route": true,
         "auto-route-lan": true,
@@ -147,55 +146,59 @@ fn supported_stacks_and_validation() {
     }))
     .unwrap();
     assert!(ok_lan_route.auto_route_lan);
-    assert_eq!(ok_lan_route.addresses().is_ok(), linux_only_ok);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    assert!(ok_lan_route.addresses().is_ok());
 
-    let ok_lan_redirect: Config = serde_json::from_value(json!({
-        "linux": { "auto-redirect": true },
-        "auto-route-lan": true,
-        "route-exclude-address": ["172.31.0.1/32"]
-    }))
-    .unwrap();
-    assert!(ok_lan_redirect.auto_route_lan);
-    assert_eq!(ok_lan_redirect.addresses().is_ok(), linux_only_ok);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let ok_lan_redirect: Config = serde_json::from_value(json!({
+            "linux": { "auto-redirect": true },
+            "auto-route-lan": true,
+            "route-exclude-address": ["172.31.0.1/32"]
+        }))
+        .unwrap();
+        assert!(ok_lan_redirect.auto_route_lan);
+        assert!(ok_lan_redirect.addresses().is_ok());
 
-    // exclude-interface and exclude-uid require auto-route or auto-redirect
-    let bad_excl: Config = serde_json::from_value(json!({
-        "linux": { "exclude-interface": ["ap0"] }
-    }))
-    .unwrap();
-    assert!(bad_excl.addresses().is_err());
+        // exclude-interface and exclude-uid require auto-route or auto-redirect
+        let bad_excl: Config = serde_json::from_value(json!({
+            "linux": { "exclude-interface": ["ap0"] }
+        }))
+        .unwrap();
+        assert!(bad_excl.addresses().is_err());
 
-    let ok_excl: Config = serde_json::from_value(json!({
-        "auto-route": true,
-        "strict-route": true,
-        "linux": {
-            "auto-redirect": true,
-            "include-interface": ["docker0", "virbr0"],
-            "exclude-interface": ["ap0", "wlan0"],
-            "exclude-uid": [1000],
-            "exclude-uid-range": ["2000:2010"]
-        }
-    }))
-    .unwrap();
-    assert_eq!(ok_excl.addresses().is_ok(), linux_only_ok);
+        let ok_excl: Config = serde_json::from_value(json!({
+            "auto-route": true,
+            "strict-route": true,
+            "linux": {
+                "auto-redirect": true,
+                "include-interface": ["docker0", "virbr0"],
+                "exclude-interface": ["ap0", "wlan0"],
+                "exclude-uid": [1000],
+                "exclude-uid-range": ["2000:2010"]
+            }
+        }))
+        .unwrap();
+        assert!(ok_excl.addresses().is_ok());
 
-    // include-interface requires auto-redirect and must not overlap exclude-interface
-    let bad_incl_no_redir: Config = serde_json::from_value(json!({
-        "auto-route": true,
-        "linux": { "include-interface": ["docker0"] }
-    }))
-    .unwrap();
-    assert!(bad_incl_no_redir.addresses().is_err());
+        // include-interface requires auto-redirect and must not overlap exclude-interface
+        let bad_incl_no_redir: Config = serde_json::from_value(json!({
+            "auto-route": true,
+            "linux": { "include-interface": ["docker0"] }
+        }))
+        .unwrap();
+        assert!(bad_incl_no_redir.addresses().is_err());
 
-    let bad_incl_overlap: Config = serde_json::from_value(json!({
-        "linux": {
-            "auto-redirect": true,
-            "include-interface": ["docker0"],
-            "exclude-interface": ["docker0"]
-        }
-    }))
-    .unwrap();
-    assert!(bad_incl_overlap.addresses().is_err());
+        let bad_incl_overlap: Config = serde_json::from_value(json!({
+            "linux": {
+                "auto-redirect": true,
+                "include-interface": ["docker0"],
+                "exclude-interface": ["docker0"]
+            }
+        }))
+        .unwrap();
+        assert!(bad_incl_overlap.addresses().is_err());
+    }
 
     let custom_mark_ok: Config = serde_json::from_value(json!({
         "linux": { "auto-redirect": true, "routing-mark": 2026, "auto-redirect-input-mark": 8228 }

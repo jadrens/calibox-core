@@ -337,6 +337,25 @@ mod net_tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_bind_interface_works_on_lo0_and_rejects_missing_interface() {
+        for (domain, target) in [
+            (socket2::Domain::IPV4, "127.0.0.1:0"),
+            (socket2::Domain::IPV6, "[::1]:0"),
+        ] {
+            let tcp = socket2::Socket::new(domain, socket2::Type::STREAM, None).unwrap();
+            bind_interface(&tcp, "lo0").unwrap();
+            let missing = bind_interface(&tcp, "utun65530").unwrap_err();
+            assert_eq!(missing.kind(), stdio::ErrorKind::NotFound);
+
+            let udp = socket2::Socket::new(domain, socket2::Type::DGRAM, None).unwrap();
+            bind_interface(&udp, "lo0").unwrap();
+            udp.bind(&target.parse::<SocketAddr>().unwrap().into())
+                .unwrap();
+        }
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_udp_disables_connreset_and_tracks_local_ips() {

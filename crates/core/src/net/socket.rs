@@ -274,6 +274,29 @@ fn socket_is_ipv4(sock: &socket2::SockRef<'_>) -> io::Result<bool> {
     Ok(sock.local_addr()?.is_ipv4())
 }
 
+#[cfg(target_os = "macos")]
+fn set_bound_interface_index(fd: std::os::fd::RawFd, is_ipv4: bool, idx: u32) -> io::Result<()> {
+    let (level, opt) = if is_ipv4 {
+        (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+    } else {
+        (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+    };
+    // SAFETY: `fd` is a live socket descriptor and `idx` is a live u32.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            std::ptr::from_ref(&idx).cast(),
+            size_of::<u32>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub fn mark(socket: &impl std::os::fd::AsFd) -> io::Result<()> {
     mark_with_bind(socket, &BindOptions::default())
@@ -285,7 +308,7 @@ pub fn mark_with_bind(socket: &impl std::os::fd::AsFd, bind: &BindOptions) -> io
     vpn::protect(socket.as_fd().as_raw_fd())?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let effective = bind.routing_mark.unwrap_or_else(routing_mark);
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     let _ = bind;
     #[cfg(target_os = "linux")]
     if effective != 0 {
@@ -297,41 +320,18 @@ pub fn mark_with_bind(socket: &impl std::os::fd::AsFd, bind: &BindOptions) -> io
         socket2::SockRef::from(socket).set_mark(val)?;
     }
     #[cfg(target_os = "macos")]
-    {
+    if bind.interface.is_none() {
         let sock = socket2::SockRef::from(socket);
         if let Ok(is_ipv4) = socket_is_ipv4(&sock) {
-            if is_ipv4 {
-                let idx = OUTBOUND_IFINDEX_V4.load(Ordering::Acquire);
-                if idx != 0 {
-                    let rc = unsafe {
-                        libc::setsockopt(
-                            socket.as_fd().as_raw_fd(),
-                            libc::IPPROTO_IP,
-                            libc::IP_BOUND_IF,
-                            std::ptr::from_ref(&idx).cast(),
-                            size_of::<u32>() as libc::socklen_t,
-                        )
-                    };
-                    if rc < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
+            let idx = if is_ipv4 {
+                OUTBOUND_IFINDEX_V4.load(Ordering::Acquire)
             } else if sock.local_addr().is_ok_and(|addr| addr.is_ipv6()) {
-                let idx = OUTBOUND_IFINDEX_V6.load(Ordering::Acquire);
-                if idx != 0 {
-                    let rc = unsafe {
-                        libc::setsockopt(
-                            socket.as_fd().as_raw_fd(),
-                            libc::IPPROTO_IPV6,
-                            libc::IPV6_BOUND_IF,
-                            std::ptr::from_ref(&idx).cast(),
-                            size_of::<u32>() as libc::socklen_t,
-                        )
-                    };
-                    if rc < 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
+                OUTBOUND_IFINDEX_V6.load(Ordering::Acquire)
+            } else {
+                0
+            };
+            if idx != 0 {
+                set_bound_interface_index(socket.as_fd().as_raw_fd(), is_ipv4, idx)?;
             }
         }
     }
@@ -478,22 +478,8 @@ pub fn bind_interface(socket: &impl std::os::fd::AsFd, interface: &str) -> io::R
             ));
         }
         let sock = socket2::SockRef::from(socket);
-        let (level, opt) = if socket_is_ipv4(&sock)? {
-            (libc::IPPROTO_IP, libc::IP_BOUND_IF)
-        } else {
-            (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
-        };
-        let rc = unsafe {
-            libc::setsockopt(
-                socket.as_fd().as_raw_fd(),
-                level,
-                opt,
-                std::ptr::from_ref(&idx).cast(),
-                size_of::<u32>() as libc::socklen_t,
-            )
-        };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
+        let is_ipv4 = socket_is_ipv4(&sock)?;
+        if let Err(err) = set_bound_interface_index(socket.as_fd().as_raw_fd(), is_ipv4, idx) {
             return Err(io::Error::new(
                 err.kind(),
                 format!("bind socket to interface '{interface}': {err}"),
