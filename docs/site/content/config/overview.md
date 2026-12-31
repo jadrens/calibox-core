@@ -437,8 +437,9 @@ inbounds:                                       # 入站监听器列表（至少
   #   # security:                               # [变体] Salamander UDP 报文混淆（客户端须一致配置）
   #   #   type: obfs                            # 开启 UDP 载荷混淆
   #   #   config:                               # Salamander 参数
-  #   #     type: salamander                    # 混淆算法：固定为 salamander
+  #   #     type: salamander                    # 混淆方式：salamander | header
   #   #     password: '<混淆口令>'              # 4..=4096 字节共享混淆口令
+  #   #     header: srtp                        # [可选] 模仿其他协议的包头：srtp | wechat | dtls | utp | wireguard
   #   #     max-packet-size: 1350               # 可选外层最大 UDP 包长（1208..=65507）
   #   # security:                               # [变体] masque 404 空响应或静态目录 / 反向代理伪装
   #   #   type: masque                          # 开启 HTTP/3 伪装
@@ -922,8 +923,9 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   # security:                               # [可选] UDP 混淆配置（默认 { type: none }）
   #   #   type: obfs                            # 启用 Salamander 混淆
   #   #   config:                               # Salamander 参数
-  #   #     type: salamander                    # 混淆算法：固定 salamander
+  #   #     type: salamander                    # 混淆方式：salamander | header
   #   #     password: '<混淆口令>'              # 4..=4096 字节共享混淆口令
+  #   #     header: srtp                        # [可选] 模仿其他协议的包头：srtp | wechat | dtls | utp | wireguard
   #   #     max-packet-size: 1350               # 可选外层最大 UDP 包长（1208..=65507）
   #   allow-udp: true                           # 是否启用 QUIC Datagram 转发 UDP（默认 true）
   #   ext:                                      # [可选] 超出 Hysteria 2 基本协议的参数

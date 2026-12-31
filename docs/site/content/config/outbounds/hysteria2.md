@@ -45,8 +45,9 @@ outbounds:
     # security:                                 # 混淆．security 只能选择一种
     #   type: obfs
     #   config:
-    #     type: salamander                      # 唯一可用的值．必填
+    #     type: salamander                      # salamander | header．必填
     #     password: '<obfs password>'           # 4-4096 字节，与服务端相同．必填
+    #     # header: srtp                        # srtp | wechat | dtls | utp | wireguard．默认：无
     #     # max-packet-size: 1400               # 1208-65507．默认：不限制
 ```
 

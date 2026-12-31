@@ -1080,7 +1080,7 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
     cb = bins["calibox"]
 
     # =========================================================================
-    # 1. XTLS/Xray-core (v26.12.22)
+    # 1. XTLS/Xray-core (v26.12.31)
     # =========================================================================
     xr = bins["xray"]
 
@@ -1481,9 +1481,9 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
 
         cases.append(Case("xray", "vless-pq-mlkem768x25519plus", direction, _xr_pq()))
 
-        # Xray Hysteria 2 (BBR & Salamander)
-        for use_obfs in (False, True):
-            def _xr_hy2(d: str = direction, obfs_on: bool = use_obfs):
+        # Xray Hysteria 2 (BBR, Salamander and packet headers)
+        for use_obfs, use_header in ((False, ""), (True, ""), (False, "srtp"), (True, "wechat"), (True, "dtls")):
+            def _xr_hy2(d: str = direction, obfs_on: bool = use_obfs, header: str = use_header):
                 def _run(work: Path, _b: dict[str, Path], pki: dict[str, str], origins: Origins) -> None:
                     sp, cp = alloc_port(), alloc_port()
                     auth = secrets.token_hex(12)
@@ -1496,6 +1496,11 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
                     xr_fm = {"quicParams": {"congestion": "bbr"}}
                     if obfs_on:
                         xr_fm["udp"] = [{"type": "salamander", "settings": {"password": obfs_pw}}]
+                    if header:
+                        obfs = cb_sec.setdefault("security", {"type": "obfs", "config": {"type": "header"}})
+                        obfs["config"]["header"] = header
+                        # The last mask is the one next to the network.
+                        xr_fm.setdefault("udp", []).append({"type": "mkcp-legacy", "settings": {"header": header}})
                     cb_in = dict(
                         {
                             "type": "hy2",
@@ -1554,7 +1559,8 @@ def build_cases(bins: dict[str, Path]) -> list[Case]:
 
                 return _run
 
-            cases.append(Case("xray", "hy2-salamander" if use_obfs else "hy2-bbr", direction, _xr_hy2()))
+            kind = "hy2-salamander" if use_obfs else "hy2-bbr"
+            cases.append(Case("xray", f"{kind}-{use_header}" if use_header else kind, direction, _xr_hy2()))
 
         # Xray SS AEAD & SS2022
         for kind, cipher, klen in [

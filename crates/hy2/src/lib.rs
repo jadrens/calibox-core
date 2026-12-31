@@ -155,7 +155,7 @@ impl Inbound {
             "ext.hop-interval is only for HY2 clients"
         );
         if let Some(obfs) = self.obfs() {
-            obfs.salamander()?;
+            obfs.mask()?;
         }
         self.quic.tuning(false, self.ext.send_earlydata)?;
         Ok(())
@@ -209,8 +209,8 @@ pub mod fuzz {
             (b"fuzzpass".as_slice(), data)
         };
         let salt = [0xA5u8; obfs::SALT_LEN];
-        let simd = obfs::Salamander::new(pw, None, true);
-        let scalar = obfs::Salamander::new(pw, None, false);
+        let simd = obfs::Salamander::new(pw, true);
+        let scalar = obfs::Salamander::new(pw, false);
         let (mut out_simd, mut out_scalar) = (Vec::new(), Vec::new());
         simd.seal(salt, rest, &mut out_simd);
         scalar.seal(salt, rest, &mut out_scalar);

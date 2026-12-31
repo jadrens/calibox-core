@@ -435,8 +435,9 @@ inbounds:                                       # Inbound listener list (at leas
   #   # security:                               # [variant] Salamander UDP packet obfuscation (client must match)
   #   #   type: obfs                            # Enable UDP payload obfuscation
   #   #   config:                               # Salamander parameters
-  #   #     type: salamander                    # Obfuscation algorithm: fixed to salamander
+  #   #     type: salamander                    # Obfuscation: salamander | header
   #   #     password: '<obfs password>'     # Shared obfuscation password, 4..=4096 bytes
+  #   #     header: srtp                        # [optional] Header of another protocol: srtp | wechat | dtls | utp | wireguard
   #   #     max-packet-size: 1350               # Optional max outer UDP packet size (1208..=65507)
   #   # security:                               # [variant] masque 404 empty response, or static directory / reverse proxy camouflage
   #   #   type: masque                          # Enable HTTP/3 camouflage
@@ -920,8 +921,9 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   # security:                               # [optional] UDP obfuscation config (default { type: none })
   #   #   type: obfs                            # Enable Salamander obfuscation
   #   #   config:                               # Salamander parameters
-  #   #     type: salamander                    # Obfuscation algorithm: salamander only
+  #   #     type: salamander                    # Obfuscation: salamander | header
   #   #     password: '<obfs password>'     # Shared obfuscation password, 4..=4096 bytes
+  #   #     header: srtp                        # [optional] Header of another protocol: srtp | wechat | dtls | utp | wireguard
   #   #     max-packet-size: 1350               # Optional max outer UDP packet size (1208..=65507)
   #   allow-udp: true                           # Relay UDP over QUIC Datagram (default true)
   #   ext:                                      # [optional] Beyond the basic Hysteria 2 protocol

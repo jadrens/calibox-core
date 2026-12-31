@@ -571,6 +571,48 @@ async fn first_packet(fixture: &Fixture, mut extra: Value) -> Result<Vec<u8>> {
 }
 
 #[tokio::test]
+async fn packets_look_like_those_of_another_protocol() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let shared = &"a".repeat(8);
+    for (header, start) in [
+        ("srtp", &[0x80, 96][..]),
+        ("wechat", &[0xa1, 0x08]),
+        ("dtls", &[23, 254, 253, 0, 1]),
+        ("utp", &[0x5a, 0x31, 1, 0]),
+        ("wireguard", &[4, 0, 0, 0]),
+    ] {
+        for config in [
+            json!({"type": "header", "header": header}),
+            json!({"type": "salamander", "password": shared, "header": header}),
+        ] {
+            let security = json!({"security": {"type": "obfs", "config": config}});
+            let packet = first_packet(&fixture, security.clone()).await?;
+            assert_eq!(&packet[..start.len()], start, "{security}");
+            let (_, _server) = fixture.serve(fixture.inbound(security.clone())?);
+            let outbound = Outbound::new(fixture.proxy(security)?)?;
+            echo(&outbound, &vec![3; 1 << 20]).await?;
+            assert_eq!(
+                outbound.exchange(flow("192.0.2.1"), vec![7; 3000]).await?,
+                vec![7; 3000]
+            );
+        }
+    }
+    for bad in [
+        json!({"type": "header"}),
+        json!({"type": "header", "header": "zoom"}),
+        json!({"type": "header", "header": "srtp", "password": shared}),
+    ] {
+        let security = json!({"security": {"type": "obfs", "config": bad}});
+        assert!(fixture.proxy(security.clone()).is_err(), "{security}");
+    }
+    let small = json!({"security": {"type": "obfs", "config": {
+        "type": "salamander", "password": shared, "header": "wechat", "max-packet-size": 1220
+    }}});
+    assert!(Outbound::new(fixture.proxy(small)?).is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn salamander_hides_quic_and_requires_the_same_password() -> Result<()> {
     let obfs = |password: &str| json!({"security": {"type": "obfs", "config": {"type": "salamander", "password": password}}});
     let fixture = Fixture::new()?;
