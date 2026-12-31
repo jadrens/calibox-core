@@ -1160,7 +1160,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     #   c-max-reuse-times: 0            # 单连接最大复用次数
   #   #     #   h-max-request-times: '600-900'  # 单 HTTP/2 连接最大请求次数
   #   #     #   h-max-reusable-secs: '1800-3000' # 单 HTTP/2 连接最大复用时长（秒）
-  #   #     #   h-keep-alive-period: 0          # H2 PING 保活周期（秒；0 用 Chrome 默认 45s，负数禁用）
+  #   #     #   h-keep-alive-period: 0          # H2 PING 保活周期（秒；0 与 Chrome 相同，负数禁用）
   #   #     # download-settings: { server: down.example.org, port: 443, config: { path: /xhttp, tls: { server-name: down.example.org } } } # [可选] 上下行分离
   #   #     tls:                                # [可选] 客户端 TLS（省略为明文 HTTP/1.1；alpn 仅 http/1.1 时用 HTTP/1.1，否则 HTTP/2）
   #   #       server-name: xhttp.example.org    # SNI 主机名

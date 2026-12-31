@@ -11,7 +11,7 @@ xmux:                                         # Connection reuse. The first five
   c-max-reuse-times: 0                        # Uses of one connection. Default: 0
   h-max-request-times: '600-900'              # Requests on one connection. Default: 600-900
   h-max-reusable-secs: '1800-3000'            # Seconds a connection is reused. Default: 1800-3000
-  h-keep-alive-period: 0                      # Seconds between PINGs, 0 is 45, -1 is off. Default: 0
+  h-keep-alive-period: 0                      # Seconds between PINGs, 0 is like Chrome, -1 is off. Default: 0
 # download-settings:                          # Send downloads through another address. Default: none
 #   server: download.example.org              # Required
 #   port: 443                                 # Required

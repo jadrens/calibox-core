@@ -2,6 +2,10 @@
 
 附加的请求头．可选．不能包含 `host`，请使用 `host` 字段．
 
+`User-Agent` 决定模仿哪种浏览器，可以填写 `chrome`、`firefox`、`safari`、`edge`、`curl` 或 `golang`，也可以填写完整的内容．默认为 `chrome`．前四种会补上该浏览器发送的其他请求头．
+
+使用 HTTP/2 时，连接设置、窗口大小、请求优先级和请求头的顺序也与该浏览器一致．`edge`、`curl`、`golang` 和无法识别的内容按 Chrome 处理．TLS 握手不模仿浏览器．
+
 **`uplink-http-method`**: `string`
 
 上传使用的 HTTP 方法．默认为 `POST`．`GET` 要求 `mode: packet-up`．
@@ -35,7 +39,7 @@
 - `c-max-reuse-times`：每个连接最多复用多少次．
 - `h-max-request-times`：每个连接最多发送多少个 HTTP 请求．
 - `h-max-reusable-secs`：连接使用多少秒后不再复用．
-- `h-keep-alive-period`：HTTP/2 PING 的间隔，单位为秒．`0` 表示 `45` 秒，负数表示关闭．
+- `h-keep-alive-period`：HTTP/2 PING 的间隔，单位为秒．`0` 表示与 Chrome 相同：空闲时不发送，超过 `10` 秒没有收到数据后再次使用连接时才发送一次．负数表示关闭．
 
 **`download-settings`**: `{ server, port, config }`
 

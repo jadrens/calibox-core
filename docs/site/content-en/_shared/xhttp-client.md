@@ -2,6 +2,10 @@
 
 Extra request headers. Optional. It cannot contain `host`; use the `host` field instead.
 
+`User-Agent` sets which browser to imitate. It can be `chrome`, `firefox`, `safari`, `edge`, `curl`, `golang` or the full text. Defaults to `chrome`. The first four also add the other headers that the browser sends.
+
+With HTTP/2, the settings of the connection, the window sizes, the priority of requests and the order of the headers are those of the browser too. For `edge`, `curl`, `golang` and unknown text they are those of Chrome. The TLS handshake does not imitate a browser.
+
 **`uplink-http-method`**: `string`
 
 The HTTP method used for uploads. Default value is `POST`. `GET` requires `mode: packet-up`.
@@ -35,7 +39,7 @@ Connection reuse. Optional. If not specified, it uses `max-connections: 3`, `h-m
 - `c-max-reuse-times`: how many times a connection is reused.
 - `h-max-request-times`: how many HTTP requests a connection carries.
 - `h-max-reusable-secs`: how many seconds a connection stays reusable.
-- `h-keep-alive-period`: the interval between HTTP/2 PINGs, in seconds. `0` means `45`, and a negative number turns them off.
+- `h-keep-alive-period`: the interval between HTTP/2 PINGs, in seconds. `0` does the same as Chrome: nothing on an idle connection, and one PING when the connection is used again after nothing arrived for `10` seconds. A negative number turns them off.
 
 **`download-settings`**: `{ server, port, config }`
 

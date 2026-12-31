@@ -1158,7 +1158,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     #   c-max-reuse-times: 0            # Max reuse count per connection
   #   #     #   h-max-request-times: '600-900'  # Max requests per HTTP/2 connection
   #   #     #   h-max-reusable-secs: '1800-3000' # Max reusable duration per HTTP/2 connection (secs)
-  #   #     #   h-keep-alive-period: 0          # H2 PING keepalive interval (secs; 0 uses Chrome default 45s, negative disables)
+  #   #     #   h-keep-alive-period: 0          # H2 PING keepalive interval (secs; 0 is like Chrome, negative disables)
   #   #     # download-settings: { server: down.example.org, port: 443, config: { path: /xhttp, tls: { server-name: down.example.org } } } # [optional] Split upload/download paths
   #   #     tls:                                # [optional] Client TLS (plaintext HTTP/1.1 if omitted; HTTP/1.1 only when alpn is just http/1.1, otherwise HTTP/2)
   #   #       server-name: xhttp.example.org    # SNI hostname
