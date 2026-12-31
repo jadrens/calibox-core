@@ -277,13 +277,6 @@ const DOC_OVERRIDES_ZH: Record<string, OverrideEntry> = {
     description: "启动选项、配置校验、信号和环境变量．",
     tag: "CLI",
   },
-  "other/server-panel": {
-    category: "other",
-    order: 1.5,
-    title: "服务端面板",
-    description: "在服务器上用网页改配置、管理用户和重启内核．",
-    tag: "面板",
-  },
   "other/benchmarks": {
     category: "other",
     order: 2,
@@ -475,13 +468,6 @@ const DOC_OVERRIDES_EN: Record<string, OverrideEntry> = {
     title: "Command Line",
     description: "Options, configuration checks, signals and environment variables.",
     tag: "CLI",
-  },
-  "other/server-panel": {
-    category: "other",
-    order: 1.5,
-    title: "Server Panel",
-    description: "Edit the configuration, manage users and restart the core in the browser.",
-    tag: "Panel",
   },
   "other/benchmarks": {
     category: "other",
