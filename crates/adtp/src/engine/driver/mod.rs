@@ -1528,6 +1528,10 @@ mod tests {
             stripe: None,
             frames: Vec::new(),
         });
+        // It takes eight round trips to agree on a queue.
+        for _ in 0..8 {
+            drv.path.arq.rtt.update(135_000, 0);
+        }
         drv.on_ack(p1, 0, &[(p1, 1)], &[], start + Duration::from_millis(140));
 
         // 1) Resume finished (reverted by 35ms queue): retx_peak Arc lease MUST be released NOW!

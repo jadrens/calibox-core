@@ -103,6 +103,8 @@ pub trait CongestionController: Send + Sync {
     fn note_cwnd_limited(&mut self, _now: Instant) {}
     /// How long the peer held back the ACK that is about to be processed.
     fn note_ack_delay(&mut self, _delay: Duration) {}
+    /// By how much round trips vary without a queue.
+    fn note_jitter(&mut self, _jitter: Duration) {}
     /// Feed a packet-level delivery rate sample from `ArqSender` (IETF
     /// `draft-cheng-iccrg-delivery-rate-estimation`). Default no-op for controllers
     /// that do not consume per-ACK delivery rate samples.
@@ -145,6 +147,8 @@ pub(crate) struct InitialTrain {
     first_ack: Option<Instant>,
     pub(super) bytes: u64,
     pub(crate) limit: Option<u64>,
+    /// Over what time the ACKs behind `limit` came.
+    took: Duration,
 }
 
 impl InitialTrain {
@@ -170,6 +174,14 @@ impl InitialTrain {
             let est =
                 (u128::from(self.bytes) * 1_035_000 / elapsed).min(u128::from(u64::MAX)) as u64;
             self.limit = Some(est);
+            self.took = Duration::from_micros(elapsed as u64);
+        }
+    }
+
+    /// Where round trips vary as much as the train took, it shows that and not the bottleneck.
+    pub(super) fn note_jitter(&mut self, jitter: Duration) {
+        if jitter > self.took / 4 {
+            self.limit = None;
         }
     }
 }
