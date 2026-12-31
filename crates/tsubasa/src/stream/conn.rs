@@ -20,12 +20,17 @@ use super::stream::{
     DEFAULT_CONN_WINDOW, DEFAULT_STREAM_WINDOW, StreamError, StreamInner, TsubasaStream,
     WINDOW_STEP,
 };
+use crate::crypto::{CAP_312, CAP_ALL_STRIPES, CAP_DATAGRAM_STRIPES, Session};
+
 use super::stripe::{
     BULK, LossShare, MARK_DELAY, MAX_RECV_SETS, MAX_STRIPE_SPAN, Odds, REPAIR_HEADER, REPORT_MOST,
     REPORT_REPEAT, Rebuild, RecvSet, RecvStore, STRIPE_MAX, STRIPE_MIN, STRIPE_QUIET, SURE,
     SentFrame, Stripe, StripeMember,
 };
-use super::tally::{Arrivals, FarState, HeldStripe, MAX_STRIPES_NAMED, Tally, append_tally};
+use super::tally::{
+    Arrivals, FarState, HeldStripe, MAX_STRIPES_NAMED, SHORT_ROOM, STRIPES_NAMED, TALLY_ROOM,
+    Tally, WHOLE_ROOM, append_tally,
+};
 use super::wire::{
     F_ACK_FREQ, F_DATAGRAM, F_GONE, F_MAX_DATA, F_MEMBER, F_OPEN, F_PING, F_REPAIR, F_RESET,
     F_STREAM, F_TALLY, F_WINDOWS, Frame, MEMBER_ROOM, STREAM_FRAME_OVERHEAD, append_ack_freq,
@@ -61,6 +66,28 @@ const DEFAULT_MAX_ACK_DELAY: Duration = Duration::from_millis(5);
 const DEFAULT_MAX_STREAMS: usize = 1024;
 const ACCEPT_QUEUE_CAP: usize = 64;
 
+/// What the peer reads of a report beyond the first release's. It may change with the session.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PeerReads {
+    /// One that names more than `STRIPES_NAMED` stripes.
+    pub all_stripes: bool,
+    /// How likely a packet is lost after one that was.
+    pub lost_again: bool,
+}
+
+impl PeerReads {
+    pub fn of(session: &Session) -> Self {
+        let caps = session.peer_caps();
+        let has = |cap| caps & cap == cap;
+        Self {
+            all_stripes: has(CAP_312) || has(CAP_ALL_STRIPES),
+            lost_again: has(CAP_312) || has(CAP_ALL_STRIPES | CAP_DATAGRAM_STRIPES),
+        }
+    }
+}
+
+pub type PeerReadsFn = Arc<dyn Fn() -> PeerReads + Send + Sync>;
+
 /// Configuration for one end of a [`StreamConn`].
 pub struct Config {
     pub client: bool,
@@ -69,6 +96,7 @@ pub struct Config {
     pub path: PathFn,
     pub reporting: Option<ReportingFn>,
     pub max_packet: MaxPacketFn,
+    pub peer_reads: PeerReadsFn,
     /// The receive window that a stream begins with. If zero, a quarter of `conn_window`, and it
     /// grows to a half for a reader that keeps up.
     pub stream_window: u64,
@@ -540,6 +568,9 @@ struct Driver {
     arr: Arrivals,
     far: FarState,
     tell_whole: usize,
+    /// The report just made names all the stripes it has room for, and when the last such went.
+    telling_all: bool,
+    told_all: Option<Instant>,
     news: bool,
     retell: usize,
     repeating: bool,
@@ -720,6 +751,8 @@ impl Driver {
             arr: Arrivals::new(),
             far: FarState::default(),
             tell_whole: 0,
+            telling_all: false,
+            told_all: None,
             news: false,
             retell: 0,
             repeating: false,
@@ -1304,7 +1337,28 @@ impl Driver {
         let top = self.arr.top;
         let settled = self.arr.settled;
         self.sets_below(next);
-        let n = self.sets.len().min(MAX_STRIPES_NAMED);
+        let reads = (self.conn.cfg.peer_reads)();
+        let mut n = self.sets.len().min(STRIPES_NAMED);
+        self.telling_all = n < self.sets.len()
+            && reads.all_stripes
+            && self
+                .told_all
+                .is_none_or(|at| now.saturating_duration_since(at) >= self.rtt() / 8);
+        if self.telling_all {
+            let mut room = (self.conn.cfg.max_packet)().saturating_sub(TALLY_ROOM);
+            let fit = self
+                .sets
+                .iter()
+                .take(MAX_STRIPES_NAMED)
+                .take_while(|set| {
+                    let takes = if set.whole { WHOLE_ROOM } else { SHORT_ROOM };
+                    let fits = takes <= room;
+                    room = room.saturating_sub(takes);
+                    fits
+                })
+                .count();
+            n = n.max(fit);
+        }
         let mut t = Tally {
             largest: top,
             settled,
@@ -1321,6 +1375,9 @@ impl Driver {
             });
         }
         append_tally(b, &t);
+        if reads.lost_again {
+            self.arr.append_again(b);
+        }
     }
 
     fn sent(&self, pn: u64) -> Option<&SentPacket> {
@@ -1749,6 +1806,9 @@ impl Driver {
     }
 
     fn reports_sent(&mut self, now: Instant) {
+        if std::mem::take(&mut self.telling_all) {
+            self.told_all = Some(now);
+        }
         if self.news {
             self.news = false;
             let times = self.report_times();
@@ -2957,6 +3017,31 @@ mod tests {
     use super::*;
     use crate::stream::wire::{append_reset, append_stream, put_uv};
 
+    fn config(peer_reads: PeerReads) -> Config {
+        Config {
+            client: false,
+            send: Arc::new(|_, _| Ok(())),
+            overhead: 40,
+            path: {
+                let path = Arc::new(cc::Estimator::new());
+                Arc::new(move || Arc::clone(&path))
+            },
+            reporting: None,
+            max_packet: Arc::new(|| 1200),
+            peer_reads: Arc::new(move || peer_reads),
+            stream_window: 0,
+            conn_window: 0,
+            send_buffer: 0,
+            max_ack_delay: Duration::ZERO,
+            max_streams: 0,
+            reserve: None,
+            tail_repair: false,
+            idle_timeout: Duration::from_secs(60),
+            keepalive: Duration::ZERO,
+            resume: None,
+        }
+    }
+
     #[test]
     fn the_inbox_takes_used_buffers() {
         let mut inbox = Inbox::new();
@@ -2969,28 +3054,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stream_window_and_late_offset_bounds() {
-        let est = Arc::new(cc::Estimator::new());
-        let path_est = Arc::clone(&est);
-        let cfg = Config {
-            client: false,
-            send: Arc::new(|_, _| Ok(())),
-            overhead: 0,
-            path: Arc::new(move || Arc::clone(&path_est)),
-            reporting: None,
-            max_packet: Arc::new(|| 1200),
-            stream_window: 0,
-            conn_window: 0,
-            send_buffer: 0,
-            max_ack_delay: Duration::ZERO,
-            max_streams: 0,
-            reserve: None,
-            tail_repair: false,
-            idle_timeout: Duration::ZERO,
-            keepalive: Duration::ZERO,
-            resume: None,
+    async fn every_stripe_is_told_of_now_and_then() {
+        let all = PeerReads {
+            all_stripes: true,
+            lost_again: false,
         };
-        let conn = StreamConn::new(cfg);
+        for (reads, named) in [(PeerReads::default(), [32, 32]), (all, [100, 32])] {
+            let mut driver = Driver::new(StreamConn::new(config(reads)));
+            let now = Instant::now();
+            driver.arr.add(100 * 256, now, true);
+            driver.sets = (0..100).map(|i| RecvSet::new(1 + 256 * i)).collect();
+            for named in named {
+                let mut report = Vec::new();
+                driver.append_report(&mut report, now);
+                driver.reports_sent(now);
+                assert!(report.len() < 1200);
+                let mut packet = Vec::new();
+                append_report_part(&mut packet, &report);
+                let parsed = parse_packet(&packet).unwrap();
+                let tally = parsed.frames[0].tally.as_ref().unwrap();
+                assert_eq!(tally.stripes.len(), named);
+                assert_eq!(tally.more, named < 100);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_window_and_late_offset_bounds() {
+        let conn = StreamConn::new(config(PeerReads::default()));
         conn.closed_flag.store(true, Ordering::Release);
 
         let mut driver = Driver::new(Arc::clone(&conn));

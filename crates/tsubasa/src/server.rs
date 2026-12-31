@@ -31,9 +31,9 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::crypto::{
-    CAP_312, CAP_ANY_CUT, CAP_BRIEF, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, CAP_TWO_KEYS,
-    DATA_OVERHEAD, HANDSHAKE_MIN_LEN, MAX_PATHS, Psk, ReplayCache, Session, is_handshake_init,
-    peek_session_id,
+    CAP_312, CAP_ALL_STRIPES, CAP_ANY_CUT, CAP_BRIEF, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM,
+    CAP_TWO_KEYS, DATA_OVERHEAD, HANDSHAKE_MIN_LEN, MAX_PATHS, Psk, ReplayCache, Session,
+    is_handshake_init, peek_session_id,
 };
 use crate::faketcp::{DoubtHandler, GiveFn, ServerListener, canonical_addr, canonical_ip};
 use crate::link::{
@@ -50,7 +50,7 @@ use crate::obfs::{Mode as ObfsMode, OVERHEAD as OBFS_OVERHEAD, Obfuscator};
 use crate::pathmemory::PathMemory;
 use crate::ports::{BatchSocket, bind_udp_reuseport, parse_port_range};
 use crate::sizing::{self, Window, WindowSpec};
-use crate::stream::{Config as StreamConfig, ReserveFn, StreamConn, TsubasaStream};
+use crate::stream::{Config as StreamConfig, PeerReads, ReserveFn, StreamConn, TsubasaStream};
 use crate::{Inbound, LookMode, Transport};
 
 const UDP_SOCKET_BUFFER: usize = 7 * 1024 * 1024;
@@ -1194,7 +1194,7 @@ async fn run(
         .unwrap_or(DEFAULT_IDLE_TIMEOUT);
     let session_idle = idle_timeout.max(MIN_SESSION_IDLE);
 
-    let mut base_caps = CAP_STREAM | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
+    let mut base_caps = CAP_STREAM | CAP_ALL_STRIPES | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
     if config.allow_udp {
         base_caps |= CAP_DATAGRAM;
     }
@@ -1433,8 +1433,13 @@ async fn carry_recv_loop(
     let replay_cache = ReplayCache::new();
     let sessions: Arc<RwLock<HashMap<u32, Arc<CarrySession>>>> =
         Arc::new(RwLock::new(HashMap::new()));
-    let mut carry_caps =
-        CAP_CARRY | CAP_STREAM | CAP_DATAGRAM | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
+    let mut carry_caps = CAP_CARRY
+        | CAP_STREAM
+        | CAP_DATAGRAM
+        | CAP_ALL_STRIPES
+        | CAP_TWO_KEYS
+        | CAP_ANY_CUT
+        | CAP_BRIEF;
     if state.config.pq || state.config.look == LookMode::Quic {
         carry_caps |= CAP_PQ;
     }
@@ -2245,6 +2250,7 @@ fn create_server_stream_conn(
     let path_cur = Arc::clone(&cur);
     let rep_cur = Arc::clone(&cur);
     let mp_cur = Arc::clone(&cur);
+    let reads_cur = Arc::clone(&cur);
     let overhead = initial_ss.link.stream_overhead();
 
     let conn = StreamConn::new(StreamConfig {
@@ -2257,6 +2263,7 @@ fn create_server_stream_conn(
             ss.link.report_now(again);
         })),
         max_packet: Arc::new(move || mp_cur.read().link.max_stream_payload()),
+        peer_reads: Arc::new(move || PeerReads::of(reads_cur.read().link.session())),
         stream_window: state.config.stream_window.unwrap_or(0),
         conn_window: state.config.conn_window.unwrap_or(0),
         send_buffer: state.config.send_buffer.unwrap_or(0),

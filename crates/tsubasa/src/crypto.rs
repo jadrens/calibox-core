@@ -37,6 +37,10 @@ pub const CAP_DATAGRAM: u64 = 1 << 4;
 pub const CAP_CARRY: u64 = 1 << 5;
 /// Capability bit: relay hop status reporting.
 pub const CAP_HOPS: u64 = 1 << 6;
+/// Capability bit: reads a stream report on more than 32 stripes (`PROTOCOL.md` §3.3 bit 7).
+pub const CAP_ALL_STRIPES: u64 = 1 << 7;
+/// Capability bit: reads the stream layer's frames 0x10 to 0x12 (bit 8), which this build does not.
+pub const CAP_DATAGRAM_STRIPES: u64 = 1 << 8;
 /// Capability bit: tsubasa 312 framing & TCP batch coalescing (`PROTOCOL.md` §3.3 / §9 bit 15).
 pub const CAP_312: u64 = 1 << 15;
 /// Capability bit: distinct X25519 keys in hybrid and standalone `key_share` entries.
@@ -47,7 +51,7 @@ pub const CAP_ANY_CUT: u64 = 1 << 20;
 pub const CAP_BRIEF: u64 = 1 << 25;
 /// Default capabilities announced by this build.
 pub const CAPABILITIES: u64 =
-    CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
+    CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_ALL_STRIPES | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
 
 /// Minimum wire length of a generated handshake datagram.
 pub const HANDSHAKE_MIN_LEN: usize = 128;

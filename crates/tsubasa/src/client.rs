@@ -35,8 +35,8 @@ use tokio::time::timeout;
 
 use crate::autowire::{AUTO_EVERY, AutoAct, AutoIn, AutoWire};
 use crate::crypto::{
-    CAP_312, CAP_ANY_CUT, CAP_BRIEF, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM, CAP_TWO_KEYS,
-    MAX_PATHS, Psk, Session, client_hello, is_handshake_init,
+    CAP_312, CAP_ALL_STRIPES, CAP_ANY_CUT, CAP_BRIEF, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM,
+    CAP_TWO_KEYS, MAX_PATHS, Psk, Session, client_hello, is_handshake_init,
 };
 use crate::faketcp::{self, ClientConn};
 use crate::hellos::Hellos;
@@ -54,7 +54,7 @@ use crate::ports::{BatchSocket, PortSelector};
 use crate::pq::{PathJoin, PqInitiator};
 use crate::sites::Sites;
 use crate::sizing::{self, Calibrator, Window, WindowSpec};
-use crate::stream::{Config as StreamConfig, StreamConn, TsubasaStream};
+use crate::stream::{Config as StreamConfig, PeerReads, StreamConn, TsubasaStream};
 use crate::{HelloMode, LookMode, Proxy, Transport};
 
 const UDP_SOCKET_BUFFER: usize = 7 * 1024 * 1024;
@@ -464,7 +464,7 @@ impl Outbound {
     }
 
     fn client_caps(&self) -> u64 {
-        let mut caps = CAP_STREAM | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
+        let mut caps = CAP_STREAM | CAP_ALL_STRIPES | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
         if self.proxy.allow_udp {
             caps |= CAP_DATAGRAM;
         }
@@ -607,6 +607,7 @@ impl Outbound {
         let path_active = Arc::clone(&active);
         let rep_active = Arc::clone(&active);
         let mp_active = Arc::clone(&active);
+        let reads_active = Arc::clone(&active);
         let reserve = self
             .max_rate_bps
             .map(|bps| make_rate_reserve(bps, overhead));
@@ -631,6 +632,7 @@ impl Outbound {
                 rep_active.read().link.report_now(again);
             })),
             max_packet: Arc::new(move || mp_active.read().link.max_stream_payload()),
+            peer_reads: Arc::new(move || PeerReads::of(reads_active.read().link.session())),
             stream_window: self.proxy.stream_window.unwrap_or(0),
             conn_window: self.proxy.conn_window.unwrap_or(0),
             send_buffer: self.proxy.send_buffer.unwrap_or(0),
@@ -894,7 +896,8 @@ impl Outbound {
                 self.proxy.obfs_prefix.to_mode_for(false),
             ))
         });
-        let mut caps = CAP_CARRY | CAP_STREAM | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
+        let mut caps =
+            CAP_CARRY | CAP_STREAM | CAP_ALL_STRIPES | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
         if self.proxy.allow_udp {
             caps |= CAP_DATAGRAM;
         }
@@ -2859,6 +2862,7 @@ mod tests {
             path: Arc::new(move || path_link.steady()),
             reporting: None,
             max_packet: Arc::new(|| 1200),
+            peer_reads: Arc::new(PeerReads::default),
             stream_window: 0,
             conn_window: 0,
             send_buffer: 0,
