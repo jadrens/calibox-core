@@ -89,12 +89,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [linux-x86_64, linux-arm64, windows-x86_64, windows-arm64, android-arm64, android-x86_64]
+        target: [linux-x86_64, linux-arm64, macos-x86_64, macos-arm64, windows-x86_64, windows-arm64, android-arm64, android-x86_64]
         # Each edition has its own machine, because optimizing and linking takes most of the time.
         edition: [standard, noncommercial]
         include:
           - { target: linux-x86_64, runner: ubuntu-24.04, rust: x86_64-unknown-linux-musl }
           - { target: linux-arm64, runner: ubuntu-24.04-arm, rust: aarch64-unknown-linux-musl }
+          - { target: macos-x86_64, runner: macos-15-intel, rust: x86_64-apple-darwin }
+          - { target: macos-arm64, runner: macos-latest, rust: aarch64-apple-darwin }
           - { target: windows-x86_64, runner: windows-latest, rust: x86_64-pc-windows-msvc }
           - { target: windows-arm64, runner: windows-11-arm, rust: aarch64-pc-windows-msvc }
           - { target: android-arm64, runner: ubuntu-24.04, rust: aarch64-linux-android }
@@ -141,6 +143,18 @@ jobs:
             rm -rf run && mkdir run && tar -C run --strip-components=1 -xzf "$archive"
             run/calibox-core -V
             run/calibox-core --check -c run/linux.yaml
+          done
+      - name: Run it on macOS
+        if: startsWith(matrix.target, 'macos')
+        run: |
+          for archive in dist/*.tar.gz; do
+            if tar -tzf "$archive" | grep -E '(^|/)\._' >/dev/null; then
+              echo "AppleDouble metadata entry found in $archive" >&2
+              exit 1
+            fi
+            rm -rf run && mkdir run && tar -C run --strip-components=1 -xzf "$archive"
+            run/calibox-core -V
+            run/calibox-core --check -c run/macos.yaml
           done
       - name: Run it on Windows
         if: startsWith(matrix.target, 'windows')
@@ -233,7 +247,7 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          [ "$(ls | wc -l)" = 20 ] && [ "$(ls *-noncommercial.* | wc -l)" = 10 ]
+          [ "$(ls | wc -l)" = 24 ] && [ "$(ls *-noncommercial.* | wc -l)" = 12 ]
           sha256sum * > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" .
           cat SHA256SUMS

@@ -152,6 +152,8 @@ jobs:
           -p calibox-webapi
       - name: DirTLS config tests
         run: cargo test --lib --locked -p calibox-dirtls config::tests
+      - name: Integration tests (tun & inbound)
+        run: cargo test --locked --no-fail-fast -p calibox-tun --test api -p calibox-inbound --test inbound
       - name: Fake-TCP with WinDivert
         shell: bash
         run: |
@@ -173,6 +175,61 @@ jobs:
           CALIBOX_CRONET_DIR=$(cygpath -w "$PWD/cronet") cargo test --lib --locked -p calibox-adtp -- --ignored libcronet_opens_real_connections
       - name: Windows example
         run: cargo run --bin calibox-core --locked -- --check -c examples/windows.yaml
+
+  # Native macOS arm64 build, x86_64 clippy, cross-platform tests, example check, and root utun smoke test.
+  macos:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'macos')
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust
+        with:
+          components: clippy
+          target: x86_64-apple-darwin
+          key: macos
+      - name: Clippy arm64
+        run: |
+          cargo clippy --locked -- -D warnings
+          cargo clippy --features tsubasa,flight-recorder --locked -- -D warnings
+          cargo clippy --tests --locked -p calibox-macos -p calibox-tun -p calibox-transport -p calibox-inbound -- -D warnings
+      - name: Clippy x86_64
+        run: |
+          cargo clippy --target x86_64-apple-darwin --locked -- -D warnings
+          cargo clippy --target x86_64-apple-darwin --features tsubasa --locked -- -D warnings
+      - name: Test crates
+        run: >-
+          cargo test --lib --locked --no-fail-fast
+          -p calibox-macos
+          -p calibox-transport
+          -p calibox-tun
+          -p calibox-direct-lab
+          -p calibox-config
+          -p calibox-route
+          -p calibox-group
+          -p calibox-dns
+          -p calibox-proxy
+          -p calibox-inbound
+          -p calibox-naive
+          -p calibox-sudoku
+          -p calibox-webapi
+      - name: DirTLS config tests
+        run: cargo test --lib --locked -p calibox-dirtls config::tests
+      - name: Integration tests (tun & inbound)
+        run: cargo test --locked --no-fail-fast -p calibox-tun --test api -p calibox-inbound --test inbound
+      - name: Test calibox-core
+        run: cargo test -p calibox-core --features tsubasa --locked --no-fail-fast
+      - name: macOS example
+        run: cargo run --bin calibox-core --locked -- --check -c examples/macos.yaml
+      - name: Root utun smoke test
+        run: |
+          bin=$(cargo test -p calibox-tun --test macos_utun --locked --no-run --message-format=json |
+            jq -r 'select(.executable != null) | .executable')
+          [ -n "$bin" ]
+          sudo "$bin" --ignored --nocapture
 
   # Every test counts. Fix a test that fails at random instead of repeating or skipping it.
   test:

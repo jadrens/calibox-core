@@ -7,7 +7,7 @@ import subprocess
 
 SPECIAL = ("core", "hy2", "dirtls", "adtp")
 TESTS = (*SPECIAL, "crates")
-RUST = {"format", "check", "windows", "android", "netns", "interop", *TESTS}
+RUST = {"format", "check", "windows", "macos", "android", "netns", "interop", *TESTS}
 ALL = RUST | {"dashboard", "docs"}
 NETNS = {"tun", "inbound", "ss", "lfp", "adtp", "tsubasa"}
 
@@ -30,7 +30,7 @@ def affected(paths, metadata):
             break
         changed |= consumers
     names = {name.removeprefix("calibox-") for name in changed}
-    jobs = {"format", "check", "windows", "android"} | names.intersection(SPECIAL)
+    jobs = {"format", "check", "windows", "macos", "android"} | names.intersection(SPECIAL)
     if names.difference(SPECIAL):
         jobs.add("crates")
     if "core" in names:

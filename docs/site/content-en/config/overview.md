@@ -1377,7 +1377,7 @@ route:                                          # Route rule list (first match f
 #     fullcone: false                           # Enable Fullcone endpoint-independent NAT for UDP sessions to direct-connect IP targets over TUN (default false)
 #     auto-route: true                          # Take over policy routing and systemd-resolved DNS via Netlink (default false) [requires root / CAP_NET_ADMIN]
 #     strict-route: false                       # Enable strict anti-leak routing (blocks traffic of unconfigured address families; requires auto-route; default false) [requires root / CAP_NET_ADMIN]
-#     auto-route-lan: false                     # Also route the local LAN subnet into the TUN (default false; before enabling, exclude the physical gateway via route-exclude-address or linux.exclude-interface; requires auto-route/auto-redirect) [requires root / CAP_NET_ADMIN]
+#     auto-route-lan: false                     # Also route the local LAN subnet into the TUN (default false; before enabling, exclude the physical gateway via route-exclude-address or linux.exclude-interface; requires auto-route/auto-redirect) [Linux / macOS / Windows]
 #     linux:                                    # Linux and Android only; ignored elsewhere
 #       route-mode: black                       # Or white, contra-tun or all-tun, which require auto-route and Linux (default black)
 #       auto-redirect: false                    # Enable kernel-level TCP redirect, UDP/ICMP mark steering & DNS DNAT via Netlink nf_tables (default false) [requires root / CAP_NET_ADMIN]
@@ -1388,6 +1388,6 @@ route:                                          # Route rule list (first match f
 #       routing-mark: 2026                      # Anti-loop SO_MARK injected into all outbound sockets when auto-route is on (1..=2147483647) [requires root / CAP_NET_ADMIN or CAP_NET_RAW]
 #       auto-redirect-input-mark: 0x2023        # Firewall mark stamped by auto-redirect UDP/ICMP chains to steer into TUN (default 0x2023, 1..=2147483647, != routing-mark) [requires root / CAP_NET_ADMIN]
 #     route-exclude-address: [172.31.0.0/16, 'fd31::/64'] # Destination CIDR list exempt from auto-route/redirect (requires auto-route or auto-redirect) [requires root / CAP_NET_ADMIN]
-#   system-proxy:                               # [optional] Automatic desktop (GNOME gsettings) system proxy setup
+#   system-proxy:                               # [optional] Automatic desktop (GNOME gsettings / macOS networksetup / Windows WinINET) system proxy setup
 #     inbound: local-mixed                      # Referenced local proxy inbound name (only http, socks5 or mixed inbounds)
 ```

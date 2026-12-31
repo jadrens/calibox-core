@@ -38,7 +38,7 @@ proxy:
     #   exclude-uid-range: ['2000:2999']              # 不经过 TUN 的用户范围．默认：[]
     #   routing-mark: 2026                            # 内核自身套接字的标记，1-2147483647．默认：2026
     #   auto-redirect-input-mark: 0x2023              # auto-redirect UDP/ICMP 打标导流标记，1-2147483647．默认：0x2023 (8227)
-  # system-proxy:                                     # 支持 Linux (GNOME) 与 Windows (WinINET)．默认：不设置
+  # system-proxy:                                     # 支持 Linux (GNOME)、macOS (networksetup) 与 Windows (WinINET)．默认：不设置
   #   inbound: local-mixed                            # http、socks5 或 mixed 入站．必填
 ```
 
@@ -84,9 +84,9 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32', 'fdfe
 
 **`auto-route-lan`**: `boolean`
 
-是否同时接管局域网流量．默认为 `false`，即自动排除当前直连的局域网，以及路由表中已配置的其他网段．支持 Linux 和 Windows．
+是否同时接管局域网流量．默认为 `false`，即自动排除当前直连的局域网，以及路由表中已配置的其他网段．支持 Linux、macOS 和 Windows．
 
-在 Windows 上，`true` 只接管默认路由所在网卡的网段，并随网络变化更新．其他网卡（如 Hyper-V、WSL 和 VPN）的网段仍然排除，因为核心的出站连接绑定在默认网卡上，无法到达这些网段．
+在 macOS 和 Windows 上，`true` 只接管默认路由所在网卡的网段，并随网络变化更新．其他网卡（如 Hyper-V、WSL 和 VPN）的网段仍然排除，因为核心的出站连接绑定在默认网卡上，无法到达这些网段．
 
 > 注意：设置 `auto-route-lan: true` 之前，必须先在 `route-exclude-address` 中排除网关和必要的管理网段，否则会断网．
 
@@ -94,7 +94,7 @@ TUN 网卡的地址，由单播 CIDR 组成．默认为 `['172.19.0.1/32', 'fdfe
 
 不经过 TUN 的目标 CIDR．默认为 `[]`．条目不能重复，不能为 `/0`，主机位必须为零．使用 `auto-route` 时，`addresses` 中必须有同一地址族的地址．
 
-`auto-route-lan`、`route-exclude-address` 和 `linux.exclude-*` 依赖 `auto-route` 或 `linux.auto-redirect`．macOS 只支持 `auto-route` 和 `route-exclude-address`，Windows 还支持 `auto-route-lan`．
+`auto-route-lan`、`route-exclude-address` 和 `linux.exclude-*` 依赖 `auto-route` 或 `linux.auto-redirect`．macOS 与 Windows 支持 `auto-route`、`strict-route`、`auto-route-lan` 和 `route-exclude-address`．
 
 **`fullcone`**: `boolean`
 
@@ -179,11 +179,21 @@ proxy:
     inbound: local-mixed
 ```
 
-通过 `gsettings`（Linux GNOME）或 HKCU WinINET 注册表（Windows）设置系统代理．正常退出时自动恢复原设置；Windows 额外将原配置写入 `<data-dir>/.system-proxy-backup.json`，进程异常崩溃后下次启动自动恢复．
+通过 `gsettings`（Linux GNOME）、`networksetup`（macOS）或 HKCU WinINET 注册表（Windows）设置系统代理．正常退出时自动恢复原设置；macOS 和 Windows 额外将原配置写入 `<data-dir>/.system-proxy-backup.json`，进程异常崩溃后下次启动自动恢复．
 
 **`inbound`**: `string`
 
 系统代理指向的本地入站名称．必填．入站类型只能是 `http`、`socks5` 或 `mixed`．
+
+## macOS utun 说明
+
+- 打开 `utun` 以及修改 BSD 路由或 DNS 需要 root 权限（`sudo`）．
+- 支持 `stack: smoltcp`（macOS 上唯一可用协议栈），以及 `auto-route`、`strict-route`、`auto-route-lan` 和 `route-exclude-address`．
+- 出站套接字通过 `IP_BOUND_IF` / `IPV6_BOUND_IF` 绑定到当前物理默认网卡，并通过 `PF_ROUTE` 监听网络变化与休眠唤醒，自动忽略 `utun*` 等虚拟网卡．
+- BSD 路由表不允许与物理网卡直连路由重复的 `(dest, mask)` 条目，因此 `auto-route-lan` 会把默认网卡的每个 `/N` 局域网子网拆成两个 `/(N+1)` 半区导入 `utun`（直连网关会先固定到物理网卡）；链路本地 IPv6 网关会自动带上 `%<iface>` 作用域．
+- 启动时自动清理上次异常退出残留的分裂默认路由或 `strict-route` 阻断路由．
+- 在 `auto-route` 下启用 `dns.enable` 或 `dns.hijack-dns` 时，通过 `networksetup` 将活跃网络服务的 DNS 指向 TUN DNS 对端，调用 `dscacheutil`/`mDNSResponder` 刷新缓存，并备份至 `/tmp/calibox-tun-dns-backup.json` 以便崩溃后恢复，退出时原样还原．
+- 经 `direct` 出站的 ping 使用 `IPPROTO_ICMP` 数据报套接字发送（视系统权限而定，无需 root）．
 
 ## Windows Wintun 说明
 

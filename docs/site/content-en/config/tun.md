@@ -38,7 +38,7 @@ proxy:
     #   exclude-uid-range: ['2000:2999']              # Ranges of users that bypass TUN. Default: []
     #   routing-mark: 2026                            # Mark of the core's own sockets, 1-2147483647. Default: 2026
     #   auto-redirect-input-mark: 0x2023              # Packet mark for auto-redirect UDP/ICMP steering, 1-2147483647. Default: 0x2023 (8227)
-  # system-proxy:                                     # Linux (GNOME) and Windows (WinINET). Default: not set
+  # system-proxy:                                     # Linux (GNOME), macOS (networksetup), and Windows (WinINET). Default: not set
   #   inbound: local-mixed                            # An http, socks5 or mixed inbound. Required
 ```
 
@@ -82,9 +82,9 @@ On Windows, it also uses the firewall platform of the system (WFP) to block prog
 
 **`auto-route-lan`**: `boolean`
 
-Whether to capture LAN traffic too. Default value is `false`: the LAN that the host is connected to and other networks in the routing table are excluded automatically. Linux and Windows only.
+Whether to capture LAN traffic too. Default value is `false`: the LAN that the host is connected to and other networks in the routing table are excluded automatically. Linux, macOS and Windows only.
 
-On Windows, `true` only captures the networks of the interface that has the default route, and follows network changes. Networks of other interfaces, such as those of Hyper-V, WSL and VPNs, stay excluded. The connections of the core are bound to the default interface and could not reach them.
+On macOS and Windows, `true` only captures the networks of the interface that has the default route, and follows network changes. Networks of other interfaces, such as those of Hyper-V, WSL and VPNs, stay excluded. The connections of the core are bound to the default interface and could not reach them.
 
 > Warning: Before setting `auto-route-lan: true`, add the gateway and management subnets to `route-exclude-address`. Otherwise the host may lose connectivity.
 
@@ -92,7 +92,7 @@ On Windows, `true` only captures the networks of the interface that has the defa
 
 Destinations that bypass TUN, as CIDRs. Default value is `[]`. Each CIDR must be unique, must not be `/0`, and must have its host bits set to zero. With `auto-route`, `addresses` needs an address of the same family.
 
-`auto-route-lan`, `route-exclude-address` and the `linux.exclude-*` options require `auto-route` or `linux.auto-redirect`. On macOS, only `auto-route` and `route-exclude-address` are available. Windows also has `auto-route-lan`.
+`auto-route-lan`, `route-exclude-address` and the `linux.exclude-*` options require `auto-route` or `linux.auto-redirect`. On macOS and Windows, `auto-route`, `strict-route`, `auto-route-lan` and `route-exclude-address` are available.
 
 **`fullcone`**: `boolean`
 
@@ -177,11 +177,21 @@ proxy:
     inbound: local-mixed
 ```
 
-Sets the system proxy through `gsettings` (Linux GNOME) or HKCU WinINET registry settings (Windows). Previous settings are restored on a clean exit. On Windows, the previous snapshot is also saved to `<data-dir>/.system-proxy-backup.json` and restored on the next startup after a crash.
+Sets the system proxy through `gsettings` (Linux GNOME), `networksetup` (macOS) or HKCU WinINET registry settings (Windows). Previous settings are restored on a clean exit. On macOS and Windows, the previous snapshot is also saved to `<data-dir>/.system-proxy-backup.json` and restored on the next startup after a crash.
 
 **`inbound`**: `string`
 
 The name of the inbound to use as the system proxy. Required. It must be an `http`, `socks5` or `mixed` inbound.
+
+## macOS utun Notes
+
+- Requires root (`sudo`) to open `utun` and modify BSD routes or DNS.
+- Supports `stack: smoltcp` (the only stack on macOS) along with `auto-route`, `strict-route`, `auto-route-lan`, and `route-exclude-address`.
+- Outbound sockets bind to the physical default interface via `IP_BOUND_IF` / `IPV6_BOUND_IF` and follow network changes detected over `PF_ROUTE` (including sleep-wake transitions). Virtual tunnel interfaces (`utun*`, etc.) are ignored.
+- On macOS, the BSD routing table forbids duplicate connected prefixes, so `auto-route-lan` splits each LAN `/N` prefix of the physical default interface into two `/(N+1)` halves directed to `utun` (pinning the gateway route first when on-link). Link-local IPv6 gateways are scoped as `fe80::...%<iface>`.
+- Orphaned split-default routes from a killed process are swept on startup.
+- When `dns.enable` or `dns.hijack-dns` is enabled with `auto-route`, DNS servers on active `networksetup` services are pointed at the TUN DNS peers, flushed via `dscacheutil`/`mDNSResponder`, backed up to `/tmp/calibox-tun-dns-backup.json` for crash recovery, and restored on exit.
+- Pings through a `direct` outbound work unprivileged via `IPPROTO_ICMP` datagram sockets when allowed by macOS.
 
 ## Windows Wintun Notes
 

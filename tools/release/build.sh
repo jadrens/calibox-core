@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Builds one target and puts its release files in dist/, in two editions: the normal one, and one
 # with tsubasa, which must not be used commercially and has -noncommercial in its name. See NOTICE.
-#   tools/release/build.sh <linux|windows|android>-<x86_64|arm64> [standard|noncommercial]
+#   tools/release/build.sh <linux|macos|windows|android>-<x86_64|arm64> [standard|noncommercial]
 # Without an edition it builds both.
-# Linux and Windows build on a machine of the same system and processor, Android on Linux x86-64.
+# Linux, macOS and Windows build on a machine of the same system and processor, Android on Linux x86-64.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
@@ -48,9 +48,17 @@ build() {
 pack() {
   mkdir "$stage/$name"
   install -m 755 "$1" "$stage/$name/calibox-core"
-  if [ "$system" = linux ]; then install -m 755 "$helper" "$stage/$name/"; fi
+  if [ "$system" = linux ] || [ "$system" = macos ]; then
+    install -m 755 "$helper" "$stage/$name/"
+  fi
   install -m 644 "${licenses[@]}" "${@:2}" "$stage/$name/"
-  tar -C "$stage" --owner=0 --group=0 --numeric-owner -czf "dist/$name.tar.gz" "$name"
+  local tar_owner
+  if [[ "$(tar --version 2>/dev/null || true)" == *bsdtar* ]]; then
+    tar_owner=(--uid 0 --gid 0 --uname "" --gname "" --numeric-owner)
+  else
+    tar_owner=(--owner=0 --group=0 --numeric-owner)
+  fi
+  COPYFILE_DISABLE=1 tar -C "$stage" "${tar_owner[@]}" -czf "dist/$name.tar.gz" "$name"
 }
 
 case $system in
@@ -98,6 +106,17 @@ PY
         STAGE=$stage ARCH=$deb NUMBER=$number CHANNEL=$channel \
           nfpm package -f "$config" -p "$format" -t "dist/$name.$format"
       done
+    done
+    ;;
+  macos)
+    triple=$cpu-apple-darwin
+    binary=$output/$triple/release/calibox-core
+    cargo build --release --locked --target "$triple" -p calibox-cronet-helper
+    helper=$output/$triple/release/calibox-cronet-helper
+    for edition in "${editions[@]}"; do
+      edition "$edition"
+      build
+      pack "$binary" examples/macos.yaml
     done
     ;;
   android)

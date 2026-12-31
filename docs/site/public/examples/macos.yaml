@@ -1,0 +1,148 @@
+version: 2
+
+# calibox-core macOS (Apple Silicon & Intel) desktop client configuration example.
+# For the complete reference covering all 15 top-level blocks and every protocol/field,
+# see `examples/linux.yaml` or `docs/config/overview`.
+#
+# Validate with:
+#   calibox-core --check -c examples/macos.yaml
+#
+# Notes:
+# - All user-space protocols (VLESS/DirTLS/REALITY, Hysteria 2 with UDP BBR/Brutal,
+#   TUIC v5, AnyTLS, Shadowsocks/SS2022, HTTP/HTTPS/SOCKS5, LFP outbound, WireGuard,
+#   Tailscale, ADTP-UDP/OBFS/QUIC, direct-lab split/tcp-oob/QUIC evasion),
+#   proxy groups, Fake-IP DNS, LuaJIT rules, `interface-name` (`IP_BOUND_IF` / `IPV6_BOUND_IF`),
+#   `networksetup` system-proxy, `PF_ROUTE` network change & sleep-wake monitoring,
+#   `libproc` PROCESS-NAME/PROCESS-PATH/UID/GID lookups (own processes unprivileged,
+#   all processes as root), and unprivileged ICMP echo work natively on macOS.
+# - Linux-only kernel features (lfp inbound, adtp-ftcp, tsubasa faketcp, tcp-congestion,
+#   tproxy, auto-redirect, SO_MARK/FWMARK) are unavailable on macOS; see
+#   `config.on-unprivileged` if sharing a configuration file across Linux and macOS.
+# - proxy.tun (`utun`, stack: smoltcp) requires root (`sudo`).
+
+config:
+  mode: rule
+  log-level: info
+  # data-dir: /Library/Application Support/calibox
+  # on-unprivileged:
+  #   default: degrade
+  #   tproxy: skip
+  #   socket-bind: ignore
+  #   tcp-cc: kernel-default
+  #   adtp-ftcp: fallback-udp
+
+api:
+  enable: true
+  listen: 127.0.0.1:9090
+
+dns:
+  enable: true
+  listen: 127.0.0.1:1053
+  ipv6: true
+  mode: fake-ip
+  # hijack-dns: true
+  fake-ip:
+    mode: random
+    ipv4-range: ['198.18.0.0/15']
+    ipv6-range: ['fc00::/18']
+  fake-ip-filter:
+    - '+.lan'
+    - '+.local'
+    - 'localhost.ptlogin2.qq.com'
+  ns:
+    - 'https://1.1.1.1/dns-query'
+    - 'quic://dns.adguard-dns.com:853'
+
+inbounds:
+  - name: local-mixed
+    type: mixed
+    listen: 127.0.0.1:7890
+
+proxy:
+  # macOS networksetup system proxy (automatically restored on exit or crash recovery).
+  system-proxy:
+    inbound: local-mixed
+
+  # macOS Layer-3 utun (requires root / sudo).
+  # Uses BSD `route` + `NET_RT_DUMP2`, IP_BOUND_IF/IPV6_BOUND_IF outbound binding,
+  # dynamic auto-route-lan subnet splitting, and networksetup DNS takeover with crash recovery.
+  # tun:
+  #   inbound: local-mixed
+  #   device: utun                                # utun (auto-numbered) or utun<N>
+  #   stack: smoltcp                              # macOS supports smoltcp only
+  #   mtu: 1500
+  #   addresses: ['172.19.0.1/30', 'fdfe:dcba:9876::1/126']
+  #   auto-route: true
+  #   strict-route: true
+  #   auto-route-lan: false
+  #   forward-icmp: route
+  #   route-exclude-address:
+  #     - 192.168.0.0/16
+  #     - 10.0.0.0/8
+
+outbounds:
+  - name: DIRECT
+    type: direct
+    # Optional BSD interface name (bound via IP_BOUND_IF / IPV6_BOUND_IF without root):
+    # interface-name: "en0"
+
+  - name: REJECT
+    type: reject
+
+  - name: vless-reality
+    type: vless
+    server: example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    transport:
+      type: reality
+      config:
+        flow: xtls-rprx-vision-udp443
+        server-name: example.com
+        public-key: MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI
+        short-id: '01234567'
+
+  - name: hy2-node
+    type: hy2
+    server: example.com
+    port: 443
+    password: replace-with-your-password
+    tls:
+      server-name: example.com
+    quic:
+      congestion: bbr
+      bbr-profile: aggressive
+
+  - name: ss-node
+    type: ss
+    server: example.com
+    port: 8388
+    cipher: aes-128-gcm
+    password: replace-with-your-password
+
+  - name: ss-adtp
+    type: ss
+    server: example.com
+    port: 8443
+    cipher: aes-128-gcm
+    password: replace-with-your-password
+    transport:
+      type: adtp-udp
+
+groups:
+  - name: PROXY
+    type: select
+    outbounds:
+      - vless-reality
+      - hy2-node
+      - ss-node
+      - ss-adtp
+      - DIRECT
+
+route:
+  - 'PROCESS-NAME,curl,DIRECT'
+  - 'DOMAIN-SUFFIX,local,DIRECT'
+  - 'IP-CIDR,127.0.0.0/8,DIRECT,no-resolve'
+  - 'IP-CIDR,192.168.0.0/16,DIRECT,no-resolve'
+  - 'IP-CIDR,10.0.0.0/8,DIRECT,no-resolve'
+  - 'MATCH,PROXY'
