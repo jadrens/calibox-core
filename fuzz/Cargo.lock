@@ -573,6 +573,7 @@ dependencies = [
  "calibox-hy2",
  "calibox-lfp",
  "calibox-link",
+ "calibox-mitm",
  "calibox-naive",
  "calibox-proxy",
  "calibox-reality",

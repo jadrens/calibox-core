@@ -20,6 +20,7 @@ calibox-dns = { path = "../crates/dns" }
 calibox-hy2 = { path = "../crates/hy2" }
 calibox-lfp = { path = "../crates/lfp" }
 calibox-link = { path = "../crates/link" }
+calibox-mitm = { path = "../crates/mitm" }
 calibox-naive = { path = "../crates/naive" }
 calibox-proxy = { path = "../crates/proxy" }
 calibox-reality = { path = "../crates/reality" }
@@ -125,6 +126,13 @@ bench = false
 [[bin]]
 name = "lfp_wire"
 path = "fuzz_targets/lfp_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mitm_http"
+path = "fuzz_targets/mitm_http.rs"
 test = false
 doc = false
 bench = false

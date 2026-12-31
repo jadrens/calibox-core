@@ -23,6 +23,11 @@ pub use store::{
     CreateMitmRule, DynamicMitmHosts, DynamicMitmRule, MitmHostsView, MitmStore, UpdateMitmRule,
 };
 
+#[doc(hidden)]
+pub mod fuzz {
+    pub use crate::proxy::fuzz_wire;
+}
+
 use anyhow::{Result, bail};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;

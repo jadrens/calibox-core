@@ -63,6 +63,7 @@ jobs:
           - tsubasa_wire
           - tuic_wire
           - lfp_wire
+          - mitm_http
     steps:
       - name: Skip non-matching target on filtered dispatch
         id: filter
