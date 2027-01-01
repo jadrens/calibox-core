@@ -665,7 +665,26 @@ fn flush_macos_dns(runner: &dyn CmdRunner) {
     let _ = runner.run("/usr/bin/killall", &["-HUP", "mDNSResponder"]);
 }
 
-fn restore_dns_snapshots(runner: &dyn CmdRunner, snaps: &[DnsSnapshot]) {
+fn save_dns_backup(path: &Path, snaps: &[DnsSnapshot]) {
+    if snaps.is_empty() {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    let Ok(json) = serde_json::to_vec(snaps) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if fs::write(&tmp, json).is_ok() && fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn restore_dns_snapshots(runner: &dyn CmdRunner, snaps: &[DnsSnapshot]) -> Vec<DnsSnapshot> {
+    let mut remaining = Vec::new();
+    let mut restored_any = false;
     for snap in snaps {
         let res = if snap.servers.is_empty() {
             runner.run(NETWORKSETUP, &["-setdnsservers", &snap.service, "Empty"])
@@ -678,29 +697,55 @@ fn restore_dns_snapshots(runner: &dyn CmdRunner, snaps: &[DnsSnapshot]) {
             }
             runner.run(NETWORKSETUP, &args)
         };
-        if let Err(error) = res {
-            tracing::warn!(service = %snap.service, %error, "failed to restore macOS DNS servers");
+        match res {
+            Ok(_) => restored_any = true,
+            Err(error) => {
+                tracing::warn!(service = %snap.service, %error, "failed to restore macOS DNS servers");
+                remaining.push(snap.clone());
+            }
         }
     }
-    if !snaps.is_empty() {
+    if restored_any {
         flush_macos_dns(runner);
     }
+    remaining
 }
 
-fn recover_stale_dns_with(runner: &dyn CmdRunner, backup_path: &Path) {
+fn recover_stale_dns_with(runner: &dyn CmdRunner, backup_path: &Path) -> Vec<DnsSnapshot> {
     let Ok(raw) = fs::read_to_string(backup_path) else {
-        return;
+        return Vec::new();
     };
     match serde_json::from_str::<Vec<DnsSnapshot>>(&raw) {
         Ok(snaps) => {
-            restore_dns_snapshots(runner, &snaps);
-            let _ = fs::remove_file(backup_path);
-            tracing::info!("recovered stale macOS TUN DNS settings from crash backup");
+            let remaining = restore_dns_snapshots(runner, &snaps);
+            save_dns_backup(backup_path, &remaining);
+            if remaining.is_empty() {
+                tracing::info!("recovered stale macOS TUN DNS settings from crash backup");
+            }
+            remaining
         }
         Err(error) => {
             tracing::warn!(%error, "removing corrupted macOS TUN DNS backup file");
             let _ = fs::remove_file(backup_path);
+            Vec::new()
         }
+    }
+}
+
+struct DnsEntry {
+    snapshot: DnsSnapshot,
+    from_stale: bool,
+    applied: bool,
+}
+
+struct DnsState {
+    closed: bool,
+    entries: Vec<DnsEntry>,
+}
+
+impl DnsState {
+    fn snapshots(&self) -> Vec<DnsSnapshot> {
+        self.entries.iter().map(|e| e.snapshot.clone()).collect()
     }
 }
 
@@ -708,7 +753,7 @@ struct DnsGuard {
     runner: Arc<dyn CmdRunner>,
     dns_ips: Vec<String>,
     backup_path: PathBuf,
-    snapshots: Mutex<Vec<DnsSnapshot>>,
+    state: Mutex<DnsState>,
 }
 
 impl DnsGuard {
@@ -718,26 +763,62 @@ impl DnsGuard {
         services: Vec<String>,
         backup_path: PathBuf,
     ) -> Option<Self> {
-        recover_stale_dns_with(runner.as_ref(), &backup_path);
-        if dns_ips.is_empty() || services.is_empty() {
+        let unrecovered = recover_stale_dns_with(runner.as_ref(), &backup_path);
+        if dns_ips.is_empty() || (services.is_empty() && unrecovered.is_empty()) {
             return None;
         }
+        let entries = unrecovered
+            .into_iter()
+            .map(|snapshot| DnsEntry {
+                snapshot,
+                from_stale: true,
+                applied: false,
+            })
+            .collect();
         let guard = Self {
             runner,
             dns_ips,
             backup_path,
-            snapshots: Mutex::new(Vec::new()),
+            state: Mutex::new(DnsState {
+                closed: false,
+                entries,
+            }),
         };
         guard.apply_services(services);
-        let has_any = !guard.snapshots.lock().is_empty();
+        let has_any = !guard.state.lock().entries.is_empty();
         has_any.then_some(guard)
     }
 
     fn apply_services(&self, services: Vec<String>) {
-        let mut snaps = self.snapshots.lock();
+        let mut state = self.state.lock();
+        if state.closed {
+            return;
+        }
         let mut changed = false;
         for service in services {
-            if snaps.iter().any(|s| s.service == service) {
+            if let Some(pos) = state
+                .entries
+                .iter()
+                .position(|e| e.snapshot.service == service)
+            {
+                if state.entries[pos].applied {
+                    continue;
+                }
+                let mut args = Vec::with_capacity(2 + self.dns_ips.len());
+                args.push("-setdnsservers");
+                args.push(&service);
+                for ip in &self.dns_ips {
+                    args.push(ip);
+                }
+                match self.runner.run(NETWORKSETUP, &args) {
+                    Ok(_) => {
+                        state.entries[pos].applied = true;
+                        changed = true;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%service, %error, "failed to set macOS TUN DNS servers");
+                    }
+                }
                 continue;
             }
             let prev = match self.runner.run(NETWORKSETUP, &["-getdnsservers", &service]) {
@@ -747,13 +828,15 @@ impl DnsGuard {
                     continue;
                 }
             };
-            snaps.push(DnsSnapshot {
-                service: service.clone(),
-                servers: prev,
+            state.entries.push(DnsEntry {
+                snapshot: DnsSnapshot {
+                    service: service.clone(),
+                    servers: prev,
+                },
+                from_stale: false,
+                applied: true,
             });
-            if let Ok(json) = serde_json::to_vec(&*snaps) {
-                let _ = fs::write(&self.backup_path, json);
-            }
+            save_dns_backup(&self.backup_path, &state.snapshots());
             let mut args = Vec::with_capacity(2 + self.dns_ips.len());
             args.push("-setdnsservers");
             args.push(&service);
@@ -766,11 +849,11 @@ impl DnsGuard {
                 }
                 Err(error) => {
                     tracing::warn!(%service, %error, "failed to set macOS TUN DNS servers");
-                    snaps.pop();
-                    if snaps.is_empty() {
-                        let _ = fs::remove_file(&self.backup_path);
-                    } else if let Ok(json) = serde_json::to_vec(&*snaps) {
-                        let _ = fs::write(&self.backup_path, json);
+                    if let Some(last) = state.entries.last()
+                        && !last.from_stale
+                    {
+                        state.entries.pop();
+                        save_dns_backup(&self.backup_path, &state.snapshots());
                     }
                 }
             }
@@ -786,13 +869,31 @@ impl DnsGuard {
             self.apply_services(active.into_iter().map(|s| s.name).collect());
         }
     }
+
+    fn restore_and_close(&self) {
+        let snaps = {
+            let mut state = self.state.lock();
+            if state.closed {
+                return;
+            }
+            state.closed = true;
+            state
+                .entries
+                .drain(..)
+                .map(|e| e.snapshot)
+                .collect::<Vec<_>>()
+        };
+        if snaps.is_empty() {
+            return;
+        }
+        let remaining = restore_dns_snapshots(self.runner.as_ref(), &snaps);
+        save_dns_backup(&self.backup_path, &remaining);
+    }
 }
 
 impl Drop for DnsGuard {
     fn drop(&mut self) {
-        let snaps = std::mem::take(&mut *self.snapshots.lock());
-        restore_dns_snapshots(self.runner.as_ref(), &snaps);
-        let _ = fs::remove_file(&self.backup_path);
+        self.restore_and_close();
     }
 }
 
@@ -870,6 +971,7 @@ impl RouteRunner for SystemRouteRunner {
 
 #[derive(Default)]
 struct LanState {
+    closed: bool,
     pins: Vec<((IpNet, String), Option<Vec<String>>)>,
     subnets: Vec<(IpNet, Vec<Vec<String>>)>,
 }
@@ -881,6 +983,9 @@ impl LanState {
         wanted: Vec<(IpNet, Option<(IpNet, String)>)>,
         runner: &mut impl RouteRunner,
     ) {
+        if self.closed {
+            return;
+        }
         let mut splittable: Vec<(IpNet, [IpNet; 2], Option<(IpNet, String)>)> = Vec::new();
         for (net, gw_pin) in wanted {
             let Some(halves) = split_subnet(net) else {
@@ -986,6 +1091,7 @@ impl LanState {
     }
 
     fn clear(&mut self, runner: &mut impl RouteRunner) {
+        self.closed = true;
         for (_, undo) in self.subnets.drain(..) {
             for del in undo.iter().rev() {
                 runner.del(del);
@@ -1033,6 +1139,10 @@ impl LanRoutes {
         self.state
             .lock()
             .reconcile(&self.ifname, wanted, &mut SystemRouteRunner);
+    }
+
+    fn cleanup_and_close(&self) {
+        self.state.lock().clear(&mut SystemRouteRunner);
     }
 }
 
@@ -1097,6 +1207,7 @@ impl Routes {
     pub(crate) fn install(config: &Config, ifname: &str) -> Result<Self> {
         let mut routes = Self::default();
         if !config.auto_route {
+            recover_stale_dns_with(&SystemCmdRunner, Path::new(DNS_BACKUP_PATH));
             return Ok(routes);
         }
         let nets = validate(config)?;
@@ -1259,6 +1370,8 @@ impl Routes {
                 PathBuf::from(DNS_BACKUP_PATH),
             )
             .map(Arc::new);
+        } else {
+            recover_stale_dns_with(&SystemCmdRunner, Path::new(DNS_BACKUP_PATH));
         }
 
         Ok(routes)
@@ -1315,9 +1428,14 @@ impl Routes {
 #[cfg(target_os = "macos")]
 impl Drop for Routes {
     fn drop(&mut self) {
-        // Restore DNS and LAN routes before removing main split routes.
-        self.dns.take();
-        self.lan.take();
+        // Restore DNS and LAN routes synchronously before removing main split routes,
+        // even if a background `spawn_blocking` refresh still holds an `Arc` clone.
+        if let Some(dns) = self.dns.take() {
+            dns.restore_and_close();
+        }
+        if let Some(lan) = self.lan.take() {
+            lan.cleanup_and_close();
+        }
         if self.bound_outbound {
             calibox_transport::net::set_outbound_interface(None, None);
         }
@@ -1577,5 +1695,155 @@ mod tests {
             Some("en1"),
             "pre-existing external gateway route must not be deleted"
         );
+    }
+
+    #[test]
+    fn dns_backup_never_captures_tun_dns_after_failed_restore() {
+        let backup = std::env::temp_dir().join(format!(
+            "calibox-macos-dns-fail-test-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&backup);
+
+        struct StatefulDnsRunner {
+            servers: Mutex<HashMap<String, Vec<String>>>,
+            fail_next_sets: Mutex<usize>,
+        }
+
+        impl CmdRunner for StatefulDnsRunner {
+            fn run(&self, program: &str, args: &[&str]) -> Result<String> {
+                if program != NETWORKSETUP {
+                    return Ok(String::new());
+                }
+                match args {
+                    ["-getdnsservers", svc] => {
+                        let map = self.servers.lock();
+                        let list = map.get(*svc).cloned().unwrap_or_default();
+                        if list.is_empty() {
+                            Ok(format!("There aren't any DNS Servers set on {svc}.\n"))
+                        } else {
+                            Ok(format!("{}\n", list.join("\n")))
+                        }
+                    }
+                    ["-setdnsservers", svc, rest @ ..] => {
+                        let mut fail = self.fail_next_sets.lock();
+                        if *fail > 0 {
+                            *fail -= 1;
+                            anyhow::bail!("simulated preferences lock contention");
+                        }
+                        drop(fail);
+                        let next = if rest == ["Empty"] {
+                            Vec::new()
+                        } else {
+                            rest.iter().map(|s| (*s).to_owned()).collect()
+                        };
+                        self.servers.lock().insert((*svc).to_owned(), next);
+                        Ok(String::new())
+                    }
+                    _ => Ok(String::new()),
+                }
+            }
+        }
+
+        // Simulate crash after Run 1: backup holds user's 1.1.1.1, OS holds our 172.19.0.2.
+        let orig = vec![DnsSnapshot {
+            service: "Wi-Fi".into(),
+            servers: vec!["1.1.1.1".into()],
+        }];
+        fs::write(&backup, serde_json::to_vec(&orig).unwrap()).unwrap();
+
+        let runner = Arc::new(StatefulDnsRunner {
+            servers: Mutex::new(HashMap::from([("Wi-Fi".into(), vec!["172.19.0.2".into()])])),
+            // First `-setdnsservers` (during stale recovery) fails; later ones succeed.
+            fail_next_sets: Mutex::new(1),
+        });
+
+        {
+            let _guard = DnsGuard::install(
+                runner.clone(),
+                vec!["172.19.0.2".into()],
+                vec!["Wi-Fi".into()],
+                backup.clone(),
+            );
+            let saved: Vec<DnsSnapshot> =
+                serde_json::from_slice(&fs::read(&backup).expect("backup must stay on disk"))
+                    .unwrap();
+            assert_eq!(
+                saved, orig,
+                "backup must keep user's 1.1.1.1 rather than overwriting with 172.19.0.2"
+            );
+        }
+
+        // After clean drop, Wi-Fi must hold user's 1.1.1.1, not our 172.19.0.2.
+        assert_eq!(
+            runner.servers.lock().get("Wi-Fi").cloned(),
+            Some(vec!["1.1.1.1".into()])
+        );
+        assert!(!backup.exists());
+
+        // Also test failed restore during Drop (e.g. reload contention): backup must remain
+        // so the reloaded generation still recovers 1.1.1.1 instead of snapshotting 172.19.0.2.
+        {
+            let _guard = DnsGuard::install(
+                runner.clone(),
+                vec!["172.19.0.2".into()],
+                vec!["Wi-Fi".into()],
+                backup.clone(),
+            )
+            .unwrap();
+            assert_eq!(
+                runner.servers.lock().get("Wi-Fi").cloned(),
+                Some(vec!["172.19.0.2".into()])
+            );
+            *runner.fail_next_sets.lock() = 1;
+        }
+        assert!(
+            backup.exists(),
+            "failed restore on drop must keep backup file for next generation"
+        );
+        {
+            let _reloaded = DnsGuard::install(
+                runner.clone(),
+                vec!["172.19.0.2".into()],
+                vec!["Wi-Fi".into()],
+                backup.clone(),
+            )
+            .unwrap();
+            let saved: Vec<DnsSnapshot> =
+                serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+            assert_eq!(saved, orig);
+        }
+        assert_eq!(
+            runner.servers.lock().get("Wi-Fi").cloned(),
+            Some(vec!["1.1.1.1".into()])
+        );
+        assert!(!backup.exists());
+
+        // Teardown via `restore_and_close` restores DNS immediately even while a
+        // background refresh task holds an `Arc<DnsGuard>`, and blocks late refreshes.
+        let shared = Arc::new(
+            DnsGuard::install(
+                runner.clone(),
+                vec!["172.19.0.2".into()],
+                vec!["Wi-Fi".into()],
+                backup.clone(),
+            )
+            .unwrap(),
+        );
+        let bg_clone = shared.clone();
+        shared.restore_and_close();
+        assert_eq!(
+            runner.servers.lock().get("Wi-Fi").cloned(),
+            Some(vec!["1.1.1.1".into()]),
+            "DNS must be restored before Routes::drop finishes even with a live Arc clone"
+        );
+        assert!(!backup.exists());
+        bg_clone.apply_services(vec!["Wi-Fi".into()]);
+        assert_eq!(
+            runner.servers.lock().get("Wi-Fi").cloned(),
+            Some(vec!["1.1.1.1".into()]),
+            "late background refresh after close must not re-apply TUN DNS"
+        );
+        assert!(!backup.exists());
     }
 }
