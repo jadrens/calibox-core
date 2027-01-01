@@ -11,10 +11,12 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
+use tokio::time::Instant;
 
 use crate::early::EarlyGate;
 use crate::wire::Frame;
@@ -185,7 +187,12 @@ pub struct StreamState {
     pub recv_highwater: u64,
     /// Peer aborted its send direction with `STREAM_RESET`; no more data will be accepted.
     pub recv_reset: bool,
-    pub pending_window_update: Option<u64>,
+    /// Window to offer next, as far as there is room for it.
+    wanted_window: Option<u64>,
+    /// Least window to want, as far as the connection is roomy.
+    opening_window: u64,
+    /// When a window was offered last.
+    offered_at: Instant,
     /// `STOP_SENDING` owed to the peer (handle dropped before the peer finished sending).
     pub pending_stop_sending: Option<u64>,
     /// `STREAM_RESET { error_code, final_size }` owed to the peer.
@@ -235,7 +242,9 @@ impl StreamState {
             recv_fin_offset: None,
             recv_highwater: 0,
             recv_reset: false,
-            pending_window_update: None,
+            wanted_window: None,
+            opening_window: 0,
+            offered_at: Instant::now(),
             pending_stop_sending: None,
             pending_reset: None,
             read_waker: None,
@@ -278,8 +287,40 @@ impl StreamState {
             || (self.is_recv_finished() && self.send_buf.is_empty() && self.send_fin_sent)
     }
 
+    /// What the peer may have on its way or waiting here that nobody has read. Of a stream that
+    /// has been quiet for long only what did arrive counts, or idle ones would take all.
+    fn held(&self, now: Instant) -> u64 {
+        if self.handle_dropped || self.conn_closed || self.reset_error.is_some() {
+            return 0;
+        }
+        let quiet = now.saturating_duration_since(self.offered_at) > QUIET_STREAM;
+        let end = if quiet {
+            self.recv_highwater
+        } else {
+            self.recv_max_offset
+        };
+        end.saturating_sub(self.recv_consumed)
+    }
+
+    fn want_more(&mut self) {
+        self.wanted_window = Some((self.recv_window * 2).max(self.opening_window));
+    }
+
+    /// Offer the window that is wanted, but no more than `most`. Returns the new limit.
+    fn offer_window(&mut self, most: u64, now: Instant) -> Option<u64> {
+        let wanted = self.wanted_window.take()?;
+        self.recv_window = wanted.min(most).min(self.max_recv_window);
+        let limit = self.recv_consumed.saturating_add(self.recv_window);
+        if limit <= self.recv_max_offset {
+            return None;
+        }
+        self.offered_at = now;
+        self.recv_max_offset = limit;
+        Some(limit)
+    }
+
     fn has_pending_control(&self) -> bool {
-        self.pending_window_update.is_some()
+        self.wanted_window.is_some()
             || self.pending_stop_sending.is_some()
             || self.pending_reset.is_some()
     }
@@ -418,14 +459,7 @@ impl StreamState {
         {
             let avail_headroom = self.recv_max_offset.saturating_sub(self.recv_highwater);
             if avail_headroom <= self.recv_window / 2 {
-                if self.recv_window < self.max_recv_window {
-                    self.recv_window = (self.recv_window * 2).min(self.max_recv_window);
-                }
-                let new_max = self.recv_consumed.saturating_add(self.recv_window);
-                if new_max > self.recv_max_offset {
-                    self.recv_max_offset = new_max;
-                    self.pending_window_update = Some(new_max);
-                }
+                self.want_more();
             }
         }
 
@@ -663,20 +697,13 @@ impl AsyncRead for AdtpStream {
             let mut should_notify =
                 new_conn >= self.conn_recv_update_threshold.load(Ordering::Relaxed);
 
-            // Emit per-stream WINDOW_UPDATE when 25% of the window has been consumed
-            // (75% remaining), with bounded auto-tuning for high-BDP clean links.
+            // Offer more once a quarter of the window has been read. A reader that keeps up gets
+            // twice as much each time.
             let remaining_win = st.recv_max_offset.saturating_sub(st.recv_consumed);
             if remaining_win <= (st.recv_window * 3) / 4 {
-                if st.recv_window < st.max_recv_window && st.recv_consumed >= st.recv_window / 4 {
-                    st.recv_window = (st.recv_window * 2).min(st.max_recv_window);
-                }
-                let new_max = st.recv_consumed + st.recv_window;
-                if new_max > st.recv_max_offset {
-                    st.recv_max_offset = new_max;
-                    st.pending_window_update = Some(new_max);
-                    self.ready.control_dirty.store(true, Ordering::Release);
-                    should_notify = true;
-                }
+                st.want_more();
+                self.ready.control_dirty.store(true, Ordering::Release);
+                should_notify = true;
             }
             drop(st);
             if should_notify {
@@ -833,6 +860,13 @@ pub(crate) struct MuxTraceSnapshot {
     pub(crate) rx_hol_blocked: bool,
 }
 
+const MIN_STREAM_WINDOW: u64 = 16 * 1024;
+/// What a stream is offered first, if the connection may grow to `ROOMY_CONNECTION`.
+const OPENING_WINDOW: u64 = 16 * 1024 * 1024;
+const ROOMY_CONNECTION: u64 = 64 * 1024 * 1024;
+/// A stream that has not asked for more window for this long is idle, or its reader has stopped.
+const QUIET_STREAM: Duration = Duration::from_secs(2);
+
 /// How far the receive window of a connection may grow from `conn_window`.
 pub(crate) fn max_conn_window(conn_window: u64) -> u64 {
     if conn_window >= 4 * 1024 * 1024 {
@@ -981,11 +1015,7 @@ impl StreamMuxer {
             return None;
         }
         let refused = self.peer_stream_count >= self.local_max_streams;
-        let s = Arc::new(Mutex::new(StreamState::new(
-            stream_id,
-            self.local_stream_window,
-            self.peer_stream_window,
-        )));
+        let s = Arc::new(Mutex::new(self.new_stream(stream_id)));
         self.insert_stream(stream_id, s.clone());
         if refused {
             let mut st = s.lock().unwrap();
@@ -1105,11 +1135,14 @@ impl StreamMuxer {
     pub fn open_stream(&mut self) -> AdtpStream {
         let id = self.next_local_stream_id;
         self.next_local_stream_id += 2;
-        let state = Arc::new(Mutex::new(StreamState::new(
-            id,
-            self.local_stream_window,
-            self.peer_stream_window,
-        )));
+        let mut st = self.new_stream(id);
+        // The offer goes out with the first data, so that the answer finds room from the start.
+        if st.opening_window > 0 {
+            st.wanted_window = Some(st.opening_window);
+            self.local_conn_window = self.local_conn_window.max(2 * OPENING_WINDOW);
+            self.ready.control_dirty.store(true, Ordering::Release);
+        }
+        let state = Arc::new(Mutex::new(st));
         self.insert_stream(id, state.clone());
         AdtpStream::new(
             id,
@@ -1144,7 +1177,7 @@ impl StreamMuxer {
         let mut st = state.lock().unwrap();
         let (added, discarded, growth) =
             st.on_incoming_data_limited(offset, fin, data, conn_budget);
-        let has_stream_wu = st.pending_window_update.is_some();
+        let has_stream_wu = st.wanted_window.is_some();
         drop(st);
         self.conn_recv_total += growth;
         self.credit_conn_window(discarded);
@@ -1201,7 +1234,8 @@ impl StreamMuxer {
                     }
                 }
             }
-        } else if let Some(s) = self.streams.get(&stream_id) {
+        } else if let Some(s) = self.get_or_create_stream(stream_id) {
+            // The offer may be here before the first data.
             let mut st = s.lock().unwrap();
             if max_offset > st.send_peer_max_offset {
                 st.send_peer_max_offset = max_offset;
@@ -1252,13 +1286,14 @@ impl StreamMuxer {
             return updates;
         }
         self.ready.control_dirty.swap(false, Ordering::AcqRel);
+        let now = Instant::now();
+        let mut held = 0;
+        let mut wanting = Vec::new();
         for s in self.streams.values() {
             let mut st = s.lock().unwrap();
-            if let Some(max_off) = st.pending_window_update.take() {
-                updates.push(Frame::WindowUpdate {
-                    stream_id: st.stream_id,
-                    max_offset: max_off,
-                });
+            held += st.held(now);
+            if st.wanted_window.is_some() {
+                wanting.push(s);
             }
             if let Some(error_code) = st.pending_stop_sending.take() {
                 updates.push(Frame::StopSending {
@@ -1274,7 +1309,52 @@ impl StreamMuxer {
                 });
             }
         }
+        let mut largest = 0;
+        for s in wanting {
+            let mut st = s.lock().unwrap();
+            // What a stream holds may have changed since, as its reader does not wait.
+            let others = held.saturating_sub(st.held(now));
+            let most = self.most_for_stream(others, st.recv_consumed > 0);
+            if let Some(max_offset) = st.offer_window(most, now) {
+                updates.push(Frame::WindowUpdate {
+                    stream_id: st.stream_id,
+                    max_offset,
+                });
+            }
+            held = others + st.held(now);
+            largest = largest.max(st.recv_window);
+        }
+        // The connection has to hold more than one stream may take.
+        let roomier = (2 * largest).min(self.max_conn_window);
+        if self.max_conn_window >= ROOMY_CONNECTION && roomier > self.local_conn_window {
+            self.local_conn_window = roomier;
+            self.tx_notify.notify_one();
+        }
         updates
+    }
+
+    /// The largest window for a stream while others hold `others` bytes. What is unread counts
+    /// against the window of the connection, and streams that nobody reads must not use it up.
+    /// So each takes a part of what the ones before left, and less if it has not been read yet.
+    fn most_for_stream(&self, others: u64, read: bool) -> u64 {
+        let all = self.max_conn_window;
+        let free = (all / 4 * 3).saturating_sub(others);
+        if read {
+            let part = (free / 3 * 2).max(all.saturating_sub(others) / 4);
+            // Never nothing, from which it could not grow again.
+            part.max(MIN_STREAM_WINDOW)
+        } else {
+            // The peer may send as much as a stream starts with in any case.
+            (free / 3).max(self.local_stream_window)
+        }
+    }
+
+    fn new_stream(&self, id: u64) -> StreamState {
+        let mut st = StreamState::new(id, self.local_stream_window, self.peer_stream_window);
+        if self.max_conn_window >= ROOMY_CONNECTION {
+            st.opening_window = OPENING_WINDOW;
+        }
+        st
     }
 
     /// Deficit Round-Robin (DRR) scheduler: pop the next `STREAM` frame up to `max_data_len`.
@@ -1442,6 +1522,8 @@ impl StreamMuxer {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1826,5 +1908,132 @@ mod tests {
         let st = s2.state.lock().unwrap();
         assert!(st.recv_window > 1024 * 1024);
         assert!(st.recv_max_offset <= st.recv_consumed + st.max_recv_window);
+    }
+
+    fn offers(mux: &mut StreamMuxer) -> HashMap<u64, u64> {
+        let frames = mux.take_window_updates().into_iter();
+        frames
+            .filter_map(|f| match f {
+                Frame::WindowUpdate {
+                    stream_id,
+                    max_offset,
+                } => Some((stream_id, max_offset)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Send as much on a stream as it takes, while `reader` reads its first bytes.
+    async fn fill(
+        mux: &mut StreamMuxer,
+        id: u64,
+        mut reader: Option<(&mut AdtpStream, usize)>,
+    ) -> u64 {
+        let chunk = Bytes::from(vec![1; 256 * 1024]);
+        let mut sent = 0;
+        loop {
+            let limit = mux.streams[&id].lock().unwrap().recv_max_offset;
+            let room = (limit - sent).min(mux.conn_recv_max_offset - mux.conn_recv_total);
+            let n = room.min(chunk.len() as u64);
+            if n == 0 {
+                return sent;
+            }
+            mux.on_stream_frame(id, sent, false, chunk.slice(..n as usize));
+            sent += n;
+            if let Some((stream, left)) = &mut reader
+                && *left > 0
+            {
+                let mut buf = vec![0; n as usize];
+                stream.read_exact(&mut buf).await.unwrap();
+                *left = left.saturating_sub(buf.len());
+            }
+            offers(mux);
+        }
+    }
+
+    /// Paused videos: whether they were read fast before or never, others have to go on.
+    #[tokio::test(start_paused = true)]
+    async fn streams_nobody_reads_leave_room_for_others() {
+        for (read_first, streams) in [(0, 20), (40 << 20, 25)] {
+            let (mut mux, _accept_rx) = test_mux(4 << 20, 1 << 20);
+            let mut paused = Vec::new();
+            for n in 0..streams {
+                let mut stream = mux.open_stream();
+                let id = stream.stream_id;
+                offers(&mut mux);
+                let took = fill(&mut mux, id, Some((&mut stream, read_first))).await;
+                let least = (read_first as u64).max(1 << 20);
+                assert!(took >= least, "{read_first}: stream {n} got {took} bytes");
+                paused.push(stream);
+                tokio::time::advance(Duration::from_secs(3)).await;
+            }
+            let held = mux.conn_recv_total - mux.conn_recv_consumed.load(Ordering::Relaxed);
+            assert!(held < 64 << 20, "{read_first}: {held} bytes are held");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn window_grows_again_when_others_let_go() {
+        let (mut mux, _accept_rx) = test_mux(4 << 20, 1 << 20);
+        let mut paused = Vec::new();
+        for _ in 0..20 {
+            let stream = mux.open_stream();
+            offers(&mut mux);
+            fill(&mut mux, stream.stream_id, None).await;
+            paused.push(stream);
+        }
+        let mut reading = mux.open_stream();
+        let state = mux.streams[&reading.stream_id].clone();
+        offers(&mut mux);
+        for others_left in [false, true] {
+            if others_left {
+                paused.clear();
+                offers(&mut mux);
+            }
+            for _ in 0..200 {
+                let (at, limit) = {
+                    let st = state.lock().unwrap();
+                    (st.recv_highwater, st.recv_max_offset)
+                };
+                let n = (limit - at).min(mux.conn_recv_max_offset - mux.conn_recv_total);
+                let n = n.min(256 << 10) as usize;
+                assert!(n > 0, "the stream is stuck");
+                mux.on_stream_frame(reading.stream_id, at, false, Bytes::from(vec![1; n]));
+                reading.read_exact(&mut vec![0; n]).await.unwrap();
+                offers(&mut mux);
+            }
+            let window = state.lock().unwrap().recv_window;
+            assert_eq!(window >= 16 << 20, others_left, "{window} bytes");
+        }
+    }
+
+    /// Idle streams that were offered much hold nothing.
+    #[tokio::test(start_paused = true)]
+    async fn idle_streams_take_no_window_from_others() {
+        let (mut mux, _accept_rx) = test_mux(4 << 20, 1 << 20);
+        let _idle: Vec<_> = (0..50).map(|_| mux.open_stream()).collect();
+        offers(&mut mux);
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let stream = mux.open_stream();
+        assert_eq!(
+            offers(&mut mux).get(&stream.stream_id),
+            Some(&OPENING_WINDOW)
+        );
+    }
+
+    /// A small connection keeps its small windows.
+    #[tokio::test]
+    async fn opening_window_needs_a_roomy_connection() {
+        let (mut mux, _accept_rx) = test_mux(1 << 20, 256 << 10);
+        let _stream = mux.open_stream();
+        assert!(offers(&mut mux).is_empty());
+    }
+
+    #[tokio::test]
+    async fn window_may_be_offered_before_the_first_data() {
+        let (mut mux, mut accept_rx) = test_mux(4 << 20, 1 << 20);
+        mux.on_window_update(2, 9 << 20);
+        let stream = accept_rx.try_recv().unwrap();
+        assert_eq!(stream.state.lock().unwrap().send_peer_max_offset, 9 << 20);
     }
 }
