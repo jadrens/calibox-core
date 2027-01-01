@@ -35,6 +35,8 @@ outbounds:
     # udp-over-stream-version: 2                # Protocol version for udp-over-stream: 1 | 2. Default: 2
     # congestion-control: cubic                 # cubic | bbr | new_reno. Default: cubic
     # zero-rtt-handshake: false                 # Use 0-RTT. Default: false
+    # ext:                                      # Settings beyond the base TUIC protocol. Default: none
+    #   send-earlydata: false                   # Send data in the first packet when reconnecting. Default: false
     # heartbeat: 10s                            # Keep-alive interval. Default: 10s
     # idle-timeout: 30s                         # Closes an idle connection. Default: 30s
     # keep-alive-period: 0s                     # QUIC transport keep-alive interval (0 disables). Default: disabled
@@ -133,7 +135,11 @@ The QUIC congestion control: `cubic`, `bbr` or `new_reno`. Default value is `cub
 
 **`zero-rtt-handshake`**: `boolean`
 
-Whether to use the 0-RTT handshake. Default value is `false`. It saves one round trip, but the first data can be replayed.
+Kept for configurations of other TUIC clients. Default: `false`. TUIC authentication depends on the finished handshake, so this alone does not make the first reply arrive sooner. For 0-RTT use [`ext.send-earlydata`](#ext).
+
+**`ext`**: [`object`](#ext)
+
+Settings beyond the base TUIC protocol. Optional.
 
 **`heartbeat`**: `integer` | `string`
 
@@ -209,3 +215,16 @@ The client certificate and key for mTLS. Optional. They must be set together. `c
 **`ech-config`**: `string`
 
 The ECHConfigList in Base64. Optional.
+
+## `ext`
+
+```yaml
+ext:
+  send-earlydata: false                   # Send data in the first packet when reconnecting. Default: false
+```
+
+Settings beyond the base TUIC protocol. Only Calibox supports them.
+
+**`send-earlydata`**: `boolean`
+
+Whether to send the authentication and data in the first packet when reconnecting. Default: `false`. The server must enable it too. The first connection still uses a normal handshake. On later ones, the first reply arrives after about one round trip. If the server refuses the data, it is sent again after the handshake. With a server that does not support this, the outbound works as normal TUIC.

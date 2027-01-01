@@ -12,9 +12,11 @@
 //! - Congestion control (`cubic`, `bbr`, `new_reno`), `zero-rtt-handshake`,
 //!   pre-auth concurrent stream synchronization, and `Upstream.dialer` UDP
 //!   proxy chaining.
+//! - Not part of TUIC: `ext.send-earlydata`, requests in the first flight.
 
 pub mod client;
 pub mod config;
+mod early;
 pub mod protocol;
 pub mod server;
 pub mod tunnel;
@@ -24,7 +26,7 @@ pub mod uot;
 mod tests;
 
 pub use client::Outbound;
-pub use config::{ClientTls, CongestionControl, Inbound, Proxy, UdpRelayMode, User};
+pub use config::{ClientTls, CongestionControl, Ext, Inbound, Proxy, UdpRelayMode, User};
 pub use protocol::{
     ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, ATYP_NONE, AUTHENTICATE_LEN, CMD_AUTHENTICATE, CMD_CONNECT,
     CMD_DISSOCIATE, CMD_HEARTBEAT, CMD_PACKET, ERROR_AUTH_FAILED, ERROR_AUTH_TIMEOUT,

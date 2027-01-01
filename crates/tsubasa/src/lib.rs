@@ -23,6 +23,7 @@ pub mod sites;
 pub mod sizing;
 pub mod stream;
 pub mod subscribe;
+mod tickets;
 
 mod client;
 mod server;
@@ -117,6 +118,15 @@ pub struct User {
     pub password: String,
 }
 
+/// What goes beyond the Tsubasa protocol. Both ends need it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Ext {
+    /// Later connections send data with their first packet.
+    #[serde(default)]
+    pub send_earlydata: bool,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Inbound {
@@ -172,6 +182,8 @@ pub struct Inbound {
     pub carry_listen: Option<String>,
     #[serde(default)]
     pub carry_password: Option<String>,
+    #[serde(default)]
+    pub ext: Ext,
 }
 
 impl Default for Inbound {
@@ -203,6 +215,7 @@ impl Default for Inbound {
             workers: None,
             carry_listen: None,
             carry_password: None,
+            ext: Ext::default(),
         }
     }
 }
@@ -390,6 +403,8 @@ pub struct Proxy {
     pub via: Option<String>,
     #[serde(default)]
     pub via_password: Option<String>,
+    #[serde(default)]
+    pub ext: Ext,
 }
 
 impl Default for Proxy {
@@ -426,6 +441,7 @@ impl Default for Proxy {
             report_interval: None,
             via: None,
             via_password: None,
+            ext: Ext::default(),
         }
     }
 }
