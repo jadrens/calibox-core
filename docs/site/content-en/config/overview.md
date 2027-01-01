@@ -341,7 +341,7 @@ inbounds:                                       # Inbound listener list (at leas
     #     max-paths: 8                          # Max validated paths per client connection (1..=8, default 8; set 1 to disable multi-socket/hopping)
     #     # tun-name: adtp0                     # [optional, only if ftcp-mode can choose tun] Dedicated ADTP TUN device name (auto-generated such as adtps<port> when omitted) [requires root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [optional, only if ftcp-mode can choose tun] Dedicated point-to-point TUN subnet CIDR (IP/xx form, 0.0.0.0 forbidden: /xx is the prefix length, 1..=30 for IPv4 and 1..=126 for IPv6; the host IP before the slash, e.g. .1, is assigned to the kernel-side TUN device, and the adjacent host IP in the same subnet, e.g. .2, is used by the ADTP userspace Fake-TCP stack; auto-allocates a non-conflicting 100.127.x.1/30 when omitted) [requires root / CAP_NET_ADMIN]
-    #     # tfo: false                          # [optional, adtp-ftcp only] TCP Fast Open (true / false / auto): handshake and first data in the SYN, needed on both ends (default false)
+    #     # tfo: false                          # [optional, adtp-ftcp / adtp-ftcp-tls only] TCP Fast Open (true / false / auto): handshake and first data in the SYN, needed on both ends (default false)
     #     allow-zero-rtt: true                  # Allow client 0-RTT with first-packet data (default true)
     #     replay-window-ms: 30000               # Handshake anti-replay window in ms (1..=300000, default 30000)
     #     replay-cache-capacity: 65536          # Anti-replay cache capacity in entries (>= 16, default 65536)
@@ -846,7 +846,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   #     # ebpf-object: built-in             # [optional, Linux only if ftcp-mode can choose driver] eBPF object: built-in (default, bundled adtp_mimic.o) or a custom .o path [requires root]
   #   #     # tun-name: adtp0                   # [optional, only if ftcp-mode can choose tun] ADTP-dedicated TUN device name (auto-generated if omitted) [requires root]
   #   #     # tun-ip: '100.127.250.1/30'        # [optional, only if ftcp-mode can choose tun] Dedicated TUN point-to-point CIDR (IP/xx, 0.0.0.0 not allowed: the address before the slash is assigned to the kernel TUN, the adjacent host IP is used by the userspace Fake-TCP stack; auto-allocated if omitted) [requires root]
-  #   #     # tfo: false                          # [optional, adtp-ftcp only] TCP Fast Open (true / false / auto): handshake and first data in the SYN, needed on both ends (default false)
+  #   #     # tfo: false                          # [optional, adtp-ftcp / adtp-ftcp-tls only] TCP Fast Open (true / false / auto): handshake and first data in the SYN, needed on both ends (default false)
   #   #     send-earlydata: true                # Enable client 0-RTT first-packet send (default true, on adtp-udp-quic false)
   #   #     mode: fec                           # Transport mode: fec (default) | retransmit
   #   #     dial: 0                             # Amount of repairs (-100..=100, default 0; negative sends more and waits less, positive sends fewer; only with mode: fec; the client decides)

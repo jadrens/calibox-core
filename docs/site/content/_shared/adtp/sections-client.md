@@ -96,7 +96,7 @@ transport:
   <!-- quote: adtp/yaml-ftcp-tls-client -->
 ```
 
-使用 [`adtp-udp`](#type-adtp-udp) 的通用字段、[`sni`](#sni) 以及 [`adtp-ftcp`](#type-adtp-ftcp) 的 `ftcp-mode` / `driver-*` / `tun-*` 字段（不支持 `tfo`）．`sni` 和 `psk` 必填，`cipher` 不能为 `none`，`send-earlydata` 默认为 `false`．客户端支持 Linux 的 `raw`、`driver`、`tun` 和 Windows 的 `driver`．
+使用 [`adtp-udp`](#type-adtp-udp) 的通用字段、[`sni`](#sni) 以及 [`adtp-ftcp`](#type-adtp-ftcp) 的 `ftcp-mode` / `driver-*` / `tun-*` / `tfo` 字段．`sni` 和 `psk` 必填，`cipher` 不能为 `none`，`send-earlydata` 默认为 `false`．客户端支持 Linux 的 `raw`、`driver`、`tun` 和 Windows 的 `driver`．
 
 <!-- quote: adtp/fields-fill-holes -->
 

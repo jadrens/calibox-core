@@ -1381,6 +1381,7 @@ fn ftcp_tls_transfers_relays_strangers_and_leaves_no_rst_or_sockets() {
                     "www.example.com",
                     &[0x42; 64],
                     false,
+                    true,
                     crate::engine_now_ms_fallback(),
                 )
                 .unwrap();

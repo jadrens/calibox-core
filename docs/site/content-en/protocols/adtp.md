@@ -96,7 +96,7 @@ When a new connection is needed, a flow joins it before the handshake is complet
 | `adtp-udp-quic` (early data is off by default, and the first connection never sends it) | 2 RTT | 1 RTT |
 | `adtp-ftcp`, `adtp-ftcp-tls` (with the Fake-TCP handshake; early data is off by default on `adtp-ftcp-tls`) | 3 RTT | 2 RTT |
 
-[TCP Fast Open](#tcp-fast-open) saves one more round trip with `adtp-ftcp`.
+[TCP Fast Open](#tcp-fast-open) saves one more round trip with `adtp-ftcp` and `adtp-ftcp-tls`.
 
 Someone could record this data and send it again, so only the following goes out early, in at most 10 packets:
 
@@ -111,7 +111,9 @@ The client tells applications that they are connected before the handshake is co
 
 ### TCP Fast Open
 
-`adtp-ftcp` starts with a Fake-TCP handshake. With `tfo: true` on both ends, the `CLIENT_HELLO` and the first data travel inside the `SYN`. The option is off by default. Calibox implements it by itself, so the kernel setting `tcp_fastopen` has no effect on it.
+`adtp-ftcp` and `adtp-ftcp-tls` start with a Fake-TCP handshake. With `tfo: true` on both ends, the `CLIENT_HELLO` and the first data travel inside the `SYN`. The option is off by default. For `adtp-ftcp`, Calibox implements it by itself, so the kernel setting `tcp_fastopen` has no effect on it. Servers with `adtp-ftcp-tls` use the kernel for it, see [below](#tfo-with-adtp-ftcp-tls).
+
+Round trips with `adtp-ftcp`:
 
 | First visit, until the first answer of the target | Default | `tfo` |
 | --- | :---: | :---: |
@@ -129,6 +131,24 @@ It works like RFC 7413:
 - The `SYN` waits up to 10 milliseconds for the first data of the application.
 
 A `SYN` with data is uncommon on the internet. Some firewalls drop or log it.
+
+#### `tfo` with `adtp-ftcp-tls`
+
+On the server, the kernel gives out the cookies and accepts a `SYN` with data. It has to be allowed to. Otherwise the server logs a warning at startup, and connections work but save no round trip:
+
+```bash
+sysctl -w net.ipv4.tcp_fastopen=3
+```
+
+The setting also applies to IPv6. Only the server needs it.
+
+| First visit, until the first answer of the target | Default | `tfo` |
+| --- | :---: | :---: |
+| No early data | 3 RTT | 2 RTT |
+| [`send-earlydata: true`](#data-in-the-first-flight-0-rtt), up to about 600 bytes of first data | 2 RTT | 1 RTT |
+| `send-earlydata: true`, more first data | 2 RTT | 2 RTT |
+
+The `ClientHello` has to leave room for data. Inside a `SYN` it therefore **uses X25519 only, without a post-quantum key exchange**. The PSK is still mixed into the session keys, so breaking X25519 later does not help anyone who does not know the PSK. Such a `ClientHello` takes about 730 bytes and differs from that of current Chrome versions, and Chrome does not send data in a `SYN` either. Leave `tfo` off if the disguise matters most. Connections without a cookie are not affected and use the full `ClientHello`.
 
 ## Core Mechanisms
 
@@ -251,14 +271,14 @@ Replay protection has these requirements:
 
 ### The disguise of `adtp-ftcp-tls`
 
-`adtp-ftcp-tls` makes a Fake-TCP connection look like a normal Chrome TLS 1.3 connection to first-packet inspection and active probing. Servers support only `ftcp-mode: raw` on Linux (`auto` selects `raw`, and any other mode fails at startup); clients support `raw`, `driver` and `tun` on Linux and `driver` on Windows. `cipher` must not be `none`, clients require [`sni`](#client-configuration) and `psk`, servers require `psks` and either [`target` or `http-target`](#server-configuration), and neither `tfo` nor `allow-udp-fallback` is allowed.
+`adtp-ftcp-tls` makes a Fake-TCP connection look like a normal Chrome TLS 1.3 connection to first-packet inspection and active probing. Servers support only `ftcp-mode: raw` on Linux (`auto` selects `raw`, and any other mode fails at startup); clients support `raw`, `driver` and `tun` on Linux and `driver` on Windows. `cipher` must not be `none`, clients require [`sni`](#client-configuration) and `psk`, servers require `psks` and either [`target` or `http-target`](#server-configuration), and `allow-udp-fallback` is not allowed.
 
 #### Handshake, probing and kernel takeover
 
 1. **Chrome TLS 1.3 handshake**: after the TCP 3-way handshake, the client builds a TLS 1.3 `ClientHello` record using the same Chrome fingerprint generator as DirTLS. The ADTP `CLIENT_HELLO` is encrypted with ChaCha20-Poly1305 under a PSK-derived key and placed inside the GREASE ECH (`0xfe0d`) extension payload, using total record lengths and ECH payload lengths (`144 / 176 / 208 / 240` bytes) that genuine Chrome emits; the outer `ClientHello` header and key-share extensions are bound as AEAD associated data. At the same time, `X25519MLKEM768` (`0x11ec`) in `key_share` performs a real hybrid post-quantum key exchange whose 64-byte shared secret is mixed into the ADTP session keys. Handshake bytes are split once according to the peer's advertised MSS, and any retransmission after segment loss or reordering reuses the original TCP sequence numbers and exact bytes.
 2. **Zero-byte-loss relaying for strangers**: the server's kernel TCP listener completes the 3-way handshake and inspects the first record with `MSG_PEEK` without consuming bytes from the receive queue. Any connection that is not TLS, does not complete the first record in time, fails AEAD verification, falls outside `replay-window-ms`, or hits the replay cache is handed intact from byte 0 to the server's configured `target` (relayed verbatim to that TLS 1.3 website) or `http-target` (terminated with the server's own certificate and reverse-proxied to an ordinary HTTP site; non-TLS input is handled as plain HTTP), never chosen from the client's `sni`, and checked against self-loops back to the listener. Relaying is bounded to 512 concurrent connections, a 60-second idle timeout and a 300-second maximum lifetime; when full, new stranger connections close immediately without hanging or triggering expensive cryptography.
 3. **Target record-size probing and caching**: the server periodically performs a real Chrome TLS 1.3 handshake using the client's `sni` against `target` or `http-target`, measures the count and lengths of the `0x17` handshake records sent after `ServerHello` while waiting for `ClientFinished`, and caches the result for 15 minutes (with a 30-second backoff after a probe failure). Before the first probe succeeds or when probing fails, the server does not block handshakes and falls back to emitting a single `2048`-byte encrypted handshake record.
-4. **Kernel-to-userspace `raw` takeover**: once authenticated, the server consumes the `ClientHello` and writes `ServerHello`, `ChangeCipherSpec`, and the `0x17` encrypted handshake records (carrying the ADTP `SERVER_HELLO`) sized to the measured `target` profile. After the kernel send queue is fully acknowledged (`TIOCOUTQ == 0`), the server attaches `SO_ATTACH_FILTER` to freeze further kernel ingress processing, drains any bytes already queued behind the `ClientHello` (such as 0-RTT records), enables `TCP_REPAIR` to read exact `snd_nxt`/`rcv_nxt`, and retains the repair-mode file descriptor for the lifetime of the flow so the kernel emits no `RST` or retransmissions. The client answers with `ChangeCipherSpec` and `Finished`.
+4. **Kernel-to-userspace `raw` takeover**: once authenticated, the server consumes the `ClientHello` and writes `ServerHello`, `ChangeCipherSpec`, and the `0x17` encrypted handshake records (carrying the ADTP `SERVER_HELLO`) sized to the measured `target` profile. Early data that has arrived goes to ADTP at once, and about the first 10 KB of answers also leave through the kernel, without waiting for the takeover. After the kernel send queue is fully acknowledged (`TIOCOUTQ == 0`), the server attaches `SO_ATTACH_FILTER` to freeze further kernel ingress processing, drains any bytes already queued behind the `ClientHello`, enables `TCP_REPAIR` to read exact `snd_nxt`/`rcv_nxt`, and retains the repair-mode file descriptor for the lifetime of the flow so the kernel emits no `RST` or retransmissions. The client answers with `ChangeCipherSpec` and `Finished`.
 
 #### Data plane, closing and unprivileged fallback
 

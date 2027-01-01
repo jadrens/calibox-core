@@ -96,4 +96,4 @@ transport:
   <!-- quote: adtp/yaml-ftcp-tls-server -->
 ```
 
-Takes the common fields of [`adtp-udp`](#type-adtp-udp), [`target`](#target) (or [`http-target`](#http-target)) and [`ftcp-mode`](#ftcp-mode). `psks` is required, either `target` or `http-target` is required, `cipher` must not be `none`, servers support only `ftcp-mode: raw` on Linux (`auto` selects `raw`, and any other mode is rejected), and neither `tfo` nor `allow-udp-fallback` is supported. Use a different PSK on every server.
+Takes the common fields of [`adtp-udp`](#type-adtp-udp), [`target`](#target) (or [`http-target`](#http-target)), [`ftcp-mode`](#ftcp-mode) and `tfo`. `psks` is required, either `target` or `http-target` is required, `cipher` must not be `none`, servers support only `ftcp-mode: raw` on Linux (`auto` selects `raw`, and any other mode is rejected), and `allow-udp-fallback` is not supported. Use a different PSK on every server.

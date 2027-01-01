@@ -7,6 +7,8 @@
 //!   and optional 0-RTT `EarlyData` TLS records over [`TxHandshakeStream`]: every retransmission
 //!   reuses the exact original TCP sequence number and identical ciphertext bytes, never encrypting
 //!   two different plaintexts under the same nonce (`Req 3`).
+//! - With `tfo` and a cookie of the server's kernel, the `SYN` carries the `ClientHello`, and
+//!   `EarlyData` if there is room.
 //! - Reassembles out-of-order/segmented server handshake flights via [`RxByteAssembler`], sends
 //!   `ChangeCipherSpec + ClientFinished`, publishes the 64-byte hybrid PQ secret for
 //!   `SessionKeys::derive_with_hybrid`, and switches to single-layer [`Veil`] header-masked
@@ -27,9 +29,10 @@ use tokio::sync::Notify;
 use super::handshake::{ClientHandshake, RxByteAssembler, TxHandshakeStream};
 use super::refill::Refill;
 use super::veil::{DecodedApp, PoppedRecord, RecordDeframer, TLS_RECORD_HDR_LEN, Veil};
-use crate::carrier::ftcp::canonical;
 use crate::carrier::ftcp::device::{Device, Inbound, Link, Outbound};
+use crate::carrier::ftcp::fastopen::{Outcome, PATHS, Tfo};
 use crate::carrier::ftcp::segment::{ACK, FIN, Header, PSH, RST, SYN};
+use crate::carrier::ftcp::{canonical, dial};
 use crate::carrier::{CarrierFuture, PacketCarrier};
 use crate::config::CarrierOptions;
 use crate::engine_now_ms_fallback;
@@ -42,6 +45,8 @@ const INITIAL_RTO: Duration = Duration::from_millis(200);
 const MAX_RTO: Duration = Duration::from_millis(1_600);
 const MAX_SYN_RETRIES: u32 = 8;
 const MAX_EARLY_STREAM_BYTES: u32 = 48 * 1024;
+/// What a `ClientHello` without ML-KEM and with the largest ECH takes, besides the server name.
+const HELLO_LEN: usize = 640;
 const CLOSING_DRAIN_WAIT: Duration = Duration::from_millis(250);
 
 enum FlowPhase {
@@ -51,6 +56,11 @@ enum FlowPhase {
         hs: Box<ClientHandshake>,
         tx_stream: TxHandshakeStream,
         syn_mss: u16,
+        /// Of the first SYN, with the data that it carried.
+        tfo: Tfo,
+        syn_len: u32,
+        /// A SYN without the option went out.
+        plain: bool,
         last_tx_at: Instant,
         rto: Duration,
         retries: u32,
@@ -187,6 +197,7 @@ pub(crate) struct FtcpTlsClientCarrier {
     sni: String,
     zero_rtt: bool,
     fill_holes: bool,
+    fast_open: bool,
     veil: Veil,
     peer_mss_cap: AtomicUsize,
     mtu_gen: AtomicU64,
@@ -223,6 +234,7 @@ impl FtcpTlsClientCarrier {
             sni,
             zero_rtt: opts.zero_rtt,
             fill_holes: opts.fill_holes,
+            fast_open: opts.tfo,
             veil: Veil::new(&psk, false),
             peer_mss_cap: AtomicUsize::new(usize::MAX),
             mtu_gen: AtomicU64::new(0),
@@ -278,38 +290,66 @@ impl FtcpTlsClientCarrier {
         match &mut flow.phase {
             FlowPhase::Idle => {
                 let first = packets[0];
+                let advertised_mss =
+                    self.inner
+                        .max_payload(1500, dst.is_ipv6())
+                        .clamp(MIN_TCP_MSS, usize::from(u16::MAX)) as u16;
+                let tfo = if self.fast_open {
+                    PATHS.offer(dst, now).0
+                } else {
+                    Tfo::None
+                };
+                let syn_room = (self.fast_open)
+                    .then(|| dial::room(dst, advertised_mss, now))
+                    .flatten();
                 let hs = ClientHandshake::new(
                     &self.psk,
                     &self.sni,
                     first,
                     self.fill_holes,
+                    syn_room.is_none(),
                     engine_now_ms_fallback(),
                 )
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-                let advertised_mss =
-                    self.inner
-                        .max_payload(1500, dst.is_ipv6())
-                        .clamp(MIN_TCP_MSS, usize::from(u16::MAX)) as u16;
-                let mut tx_stream =
-                    TxHandshakeStream::new(hs.client_hello_record(), advertised_mss);
-                for extra in &packets[1..] {
-                    if self.zero_rtt
-                        && tx_stream.total_len() < MAX_EARLY_STREAM_BYTES
-                        && let Ok(rec) = self.veil.encode_record(extra)
-                    {
-                        tx_stream.append(&rec);
-                    }
-                }
+                let mss = syn_room.map_or(advertised_mss, |room| room as u16);
+                let early: Vec<Vec<u8>> = (packets[1..].iter())
+                    .filter(|_| self.zero_rtt)
+                    .scan(hs.client_hello_record().len(), |sent, extra| {
+                        let room = *sent < MAX_EARLY_STREAM_BYTES as usize;
+                        let rec = room.then(|| self.veil.encode_record(extra).ok())?;
+                        *sent += rec.as_ref().map_or(0, Vec::len);
+                        Some(rec)
+                    })
+                    .flatten()
+                    .collect();
+                // Every append begins a new segment, and the SYN has only the first one.
+                let tx_stream = if syn_room.is_some() {
+                    let all = [hs.client_hello_record(), &early.concat()].concat();
+                    TxHandshakeStream::new(&all, mss)
+                } else {
+                    let mut stream = TxHandshakeStream::new(hs.client_hello_record(), mss);
+                    early.iter().for_each(|rec| stream.append(rec));
+                    stream
+                };
                 let isn = flow.isn;
                 flow.snd_una = isn;
                 flow.snd_nxt = isn.wrapping_add(1);
-                let syn_hdr = flow.hdr.next(local_ip, dst, isn, 0, SYN, advertised_mss);
-                out.push((syn_hdr, DEFAULT_TCP_WINDOW, Vec::new()));
+                let mut syn_hdr = flow.hdr.next(local_ip, dst, isn, 0, SYN, advertised_mss);
+                syn_hdr.tfo = tfo;
+                let in_syn = match (syn_room, tx_stream.unacked_segments(0).first()) {
+                    (Some(_), Some((_, bytes))) => bytes.to_vec(),
+                    _ => Vec::new(),
+                };
+                let syn_len = in_syn.len() as u32;
+                out.push((syn_hdr, DEFAULT_TCP_WINDOW, in_syn));
                 flow.phase = FlowPhase::SynSent {
                     first_adtp_pkt: first.to_vec(),
                     hs: Box::new(hs),
                     tx_stream,
                     syn_mss: advertised_mss,
+                    tfo,
+                    syn_len,
+                    plain: tfo == Tfo::None,
                     last_tx_at: now,
                     rto: INITIAL_RTO,
                     retries: 0,
@@ -319,6 +359,7 @@ impl FtcpTlsClientCarrier {
                 first_adtp_pkt,
                 tx_stream,
                 syn_mss,
+                plain,
                 last_tx_at,
                 ..
             } => {
@@ -338,6 +379,8 @@ impl FtcpTlsClientCarrier {
                 }
                 if resend_syn {
                     *last_tx_at = now;
+                    // Whatever swallowed the first SYN, a plain one has the best chance.
+                    *plain = true;
                     let mss = *syn_mss;
                     let isn = flow.isn;
                     let syn_hdr = flow.hdr.next(local_ip, dst, isn, 0, SYN, mss);
@@ -443,6 +486,7 @@ impl FtcpTlsClientCarrier {
         match &mut flow.phase {
             FlowPhase::SynSent {
                 syn_mss,
+                plain,
                 last_tx_at,
                 rto,
                 retries,
@@ -459,6 +503,7 @@ impl FtcpTlsClientCarrier {
                     ));
                 }
                 *retries += 1;
+                *plain = true;
                 *rto = (*rto * 2).min(MAX_RTO);
                 *last_tx_at = now;
                 let mss = *syn_mss;
@@ -521,15 +566,17 @@ impl FtcpTlsClientCarrier {
 
         match &mut flow.phase {
             FlowPhase::Idle | FlowPhase::Closed => {}
-            FlowPhase::SynSent { .. } => {
+            FlowPhase::SynSent { syn_len, .. } => {
+                // Of the data in the SYN, the server acknowledges what it took.
+                let acked = tcp.ack.wrapping_sub(flow.isn.wrapping_add(1));
                 if tcp.flags & RST != 0 {
-                    if tcp.ack == flow.isn.wrapping_add(1) {
+                    if acked <= *syn_len {
                         flow.phase = FlowPhase::Closed;
                         return Err(io::Error::from(io::ErrorKind::ConnectionRefused));
                     }
                     return Ok(out);
                 }
-                if tcp.flags & (SYN | ACK) != (SYN | ACK) || tcp.ack != flow.isn.wrapping_add(1) {
+                if tcp.flags & (SYN | ACK) != (SYN | ACK) || acked > *syn_len {
                     return Ok(out);
                 }
 
@@ -537,7 +584,9 @@ impl FtcpTlsClientCarrier {
                     first_adtp_pkt,
                     hs,
                     mut tx_stream,
-                    syn_mss,
+                    tfo,
+                    syn_len,
+                    plain,
                     ..
                 } = std::mem::replace(&mut flow.phase, FlowPhase::Idle)
                 else {
@@ -546,7 +595,22 @@ impl FtcpTlsClientCarrier {
 
                 flow.irs = tcp.seq;
                 flow.rcv_nxt = tcp.seq.wrapping_add(1);
-                flow.snd_una = flow.isn.wrapping_add(1);
+                flow.snd_una = tcp.ack;
+                if tfo != Tfo::None {
+                    let taken = syn_len != 0 && acked == syn_len;
+                    if taken {
+                        PATHS.learn(src, Outcome::Taken, now);
+                    }
+                    match tcp.tfo {
+                        Tfo::Cookie(cookie) => {
+                            let mss = tcp.mss.unwrap_or(MIN_TCP_MSS as u16);
+                            PATHS.learn(src, Outcome::Cookie(cookie, mss), now);
+                        }
+                        _ if taken => {}
+                        _ if plain => PATHS.learn(src, Outcome::Lost, now),
+                        _ => PATHS.learn(src, Outcome::Refused, now),
+                    }
+                }
 
                 if let Some(peer_mss) = tcp.mss.filter(|&m| m > 0) {
                     let clamped = usize::from(peer_mss).max(MIN_TCP_MSS);
@@ -554,7 +618,7 @@ impl FtcpTlsClientCarrier {
                     if clamped < prev {
                         self.mtu_gen.fetch_add(1, Ordering::Relaxed);
                     }
-                    if peer_mss < syn_mss {
+                    if usize::from(peer_mss) < tx_stream.mss() {
                         // Re-slice existing ciphertext bytes to smaller peer MSS without re-encrypting!
                         let existing_bytes = tx_stream.unacked_segments(0);
                         let mut combined = Vec::with_capacity(tx_stream.total_len() as usize);
@@ -568,10 +632,10 @@ impl FtcpTlsClientCarrier {
                 let base_seq = flow.isn.wrapping_add(1);
                 let ack = flow.rcv_nxt;
                 // 3WHS completion bare ACK followed immediately by segmented ClientHello (+ 0-RTT).
-                let ack_hdr = flow.hdr.next(local_ip, src, base_seq, ack, ACK, 0);
+                let ack_hdr = flow.hdr.next(local_ip, src, tcp.ack, ack, ACK, 0);
                 out.push((ack_hdr, flow.hdr.window, Vec::new()));
 
-                let segs = tx_stream.unacked_segments(0);
+                let segs = tx_stream.unacked_segments(acked);
                 flow.snd_nxt = base_seq.wrapping_add(tx_stream.total_len());
                 let count = segs.len();
                 for (i, (off, bytes)) in segs.into_iter().enumerate() {
@@ -605,6 +669,13 @@ impl FtcpTlsClientCarrier {
                         flow.phase = FlowPhase::Closed;
                         return Err(io::Error::from(io::ErrorKind::ConnectionReset));
                     }
+                    return Ok(out);
+                }
+                if tcp.flags & SYN != 0 {
+                    // Our ACK got lost. With everything in the SYN, no data brings it.
+                    let (seq, ack) = (flow.snd_nxt, flow.rcv_nxt);
+                    let h = flow.hdr.next(local_ip, src, seq, ack, ACK, 0);
+                    out.push((h, flow.hdr.window, Vec::new()));
                     return Ok(out);
                 }
 
@@ -704,7 +775,7 @@ impl FtcpTlsClientCarrier {
                             flight3_seq,
                             flight3_bytes,
                             last_rx_end: hs_end,
-                            deframer: RecordDeframer::new(),
+                            deframer: hs.take_deframer(),
                             local_closed: false,
                             peer_closed,
                         };
@@ -744,14 +815,17 @@ impl FtcpTlsClientCarrier {
                 let seg_end = tcp.seq.wrapping_add(seg.payload.len() as u32);
                 // If the server kernel retransmitted part of `ServerFlight` before takeover
                 // because our ACK + Flight 3 was lost, re-emit the exact Flight 3 at `flight3_seq`.
-                if !seg.payload.is_empty() && seq_le(seg_end, *handshake_end_rcv_nxt) {
+                if !seg.payload.is_empty() && seq_lt(tcp.seq, *handshake_end_rcv_nxt) {
                     let f3_seq = *flight3_seq;
                     let f3_payload = flight3_bytes.to_vec();
                     let ack = flow.rcv_nxt;
                     let h = flow.hdr.next(local_ip, src, f3_seq, ack, ACK | PSH, 0);
                     out.push((h, flow.hdr.window, f3_payload));
-                    flow.acknowledge(&mut out);
-                    return Ok(out);
+                    // Answers of the server may share a segment with the end of the flight.
+                    if seq_le(seg_end, *handshake_end_rcv_nxt) {
+                        flow.acknowledge(&mut out);
+                        return Ok(out);
+                    }
                 }
                 let len = seg.payload.len() + usize::from(tcp.flags & FIN != 0);
                 let wanted =
@@ -1035,6 +1109,17 @@ impl PacketCarrier for FtcpTlsClientCarrier {
                 Err(one_by_one())
             }
         }
+    }
+
+    fn syn_room(&self, dst: SocketAddr) -> Option<usize> {
+        if !self.fast_open || !self.zero_rtt {
+            return None;
+        }
+        let dst = canonical(dst);
+        let mss = self.inner.max_payload(1500, dst.is_ipv6());
+        let mss = mss.clamp(MIN_TCP_MSS, usize::from(u16::MAX)) as u16;
+        // The packet that the hello hides counts twice here, for what frames the others.
+        Some(dial::room(dst, mss, Instant::now())?.saturating_sub(HELLO_LEN + self.sni.len()))
     }
 
     fn send_first<'a>(&'a self, dst: SocketAddr, packets: &'a [&'a [u8]]) -> CarrierFuture<'a, ()> {

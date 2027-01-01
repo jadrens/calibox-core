@@ -557,6 +557,7 @@ fn fast_open_belongs_to_fake_tcp() {
     for (carrier, tfo, ok) in [
         (CarrierKind::Ftcp, serde_json::json!(true), true),
         (CarrierKind::Ftcp, serde_json::json!("auto"), true),
+        (CarrierKind::FtcpTls, serde_json::json!(true), true),
         (CarrierKind::Udp, serde_json::json!(true), false),
         (CarrierKind::UdpObfs, serde_json::json!("auto"), false),
     ] {
@@ -566,6 +567,12 @@ fn fast_open_belongs_to_fake_tcp() {
         (client.carrier, server.carrier) = (carrier, carrier);
         client.obfs_password = (carrier == CarrierKind::UdpObfs).then(|| "x".repeat(16));
         server.obfs_password = client.obfs_password.clone();
+        if carrier == CarrierKind::FtcpTls {
+            (client.cipher, server.cipher) = (CipherSuite::Auto, CipherSuite::Auto);
+            (client.psk, server.psks) = (Some([7; 32]), vec![[7; 32]]);
+            client.sni = Some("www.example.com".to_owned());
+            server.target = Some("www.example.com:443".to_owned());
+        }
         assert_eq!(client.validate().is_ok(), ok, "{carrier:?}");
         assert_eq!(server.validate().is_ok(), ok, "{carrier:?}");
     }
@@ -801,10 +808,6 @@ fn ftcp_tls_config_validation() {
             ..client.clone()
         },
         ClientConfig {
-            tfo: true,
-            ..client.clone()
-        },
-        ClientConfig {
             carrier: CarrierKind::Udp,
             ..client.clone()
         },
@@ -858,10 +861,6 @@ fn ftcp_tls_config_validation() {
             },
             ServerConfig {
                 ftcp_mode: FtcpModes::List(vec![FtcpMode::Raw, FtcpMode::Driver]),
-                ..server.clone()
-            },
-            ServerConfig {
-                tfo: true,
                 ..server.clone()
             },
             ServerConfig {

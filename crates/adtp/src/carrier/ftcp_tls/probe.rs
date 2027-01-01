@@ -288,7 +288,7 @@ fn build_probe_client_hello(sni: &str) -> io::Result<Vec<u8>> {
         &session_id,
         &x25519_pk,
         sni,
-        mlkem_ek.as_ref(),
+        Some(mlkem_ek.as_ref()),
         176,
     )?;
     rand::rngs::OsRng.fill_bytes(&mut hello[ech_slot]);
