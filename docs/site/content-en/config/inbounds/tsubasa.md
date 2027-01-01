@@ -29,6 +29,7 @@ inbounds:
     # users:                                    # Multi-user credential list
     #   - name: alice
     #     password: '<password>'
+    #   - user: bob                             # Or refer to the top-level users
     # transport: udp                            # udp | faketcp | auto (faketcp/auto are Linux-only). Default: udp
     # ports: '15300-15310'                      # Extra ports or ranges (up to 64 total ports)
     # workers: 1                                # Linux SO_REUSEPORT receive loops per port. Default: 1
@@ -79,7 +80,7 @@ The interface to bind to via `SO_BINDTODEVICE` (`1–15` bytes). Optional. Requi
 
 **`password` / `users`**: `string` / `list of objects`
 
-Shared password or multi-user list. At least one must be configured and every password must be non-empty. Each entry in `users` accepts `password` and an optional `name`.
+Shared password or multi-user list. At least one must be configured and every password must be non-empty. Each entry in `users` accepts `password` and an optional `name`, or refers to a user of the top-level [`users`](/docs/config/users/) with `user` and uses their `password`. The shared `password` cannot be set together with such references.
 
 **`transport`**: `string`
 

@@ -12,7 +12,7 @@ users:
     # traffic-limit: 10GiB                # 配额，字节数或带单位：B-PB、KiB-PiB．默认：不限
     # username: alice-basic               # 用于 HTTP(S)、SOCKS5、Mixed 和 NaiveProxy．默认：同 name
     # short-password: '<short-password>'  # 用于 HTTP(S)、SOCKS5、Mixed 和 NaiveProxy．默认：同 password
-    password: '<password>'                # 用于 HY2、TUIC、AnyTLS、SS 和 SS2022．默认：无
+    password: '<password>'                # 用于 HY2、TUIC、AnyTLS、Tsubasa、SS 和 SS2022．默认：无
     # uuid: '<vless-uuid>'                # 用于 VLESS、LFP 和 TUIC．默认：无
     # short-id: 'a1b2'                    # 用于 VLESS，0-16 位十六进制，位数为偶数．需要 uuid．默认：无
     # sudoku-key: '<private-key>'         # 用于 Sudoku 出站和入站（可自动导出凭据）．默认：无
@@ -43,7 +43,7 @@ HTTP(S)、SOCKS5、Mixed 和 NaiveProxy 的密码．可选，省略时使用 `pa
 
 **`password`**: `string`
 
-HY2、TUIC、AnyTLS、SS 和 SS2022 使用的密码，其中 SS2022 须填写 Base64 密钥．可选．未设置 `short-password` 时，也用于 Basic 和 SOCKS5 认证．
+HY2、TUIC、AnyTLS、Tsubasa、SS 和 SS2022 使用的密码，其中 SS2022 须填写 Base64 密钥．可选．未设置 `short-password` 时，也用于 Basic 和 SOCKS5 认证．
 
 **`uuid`**: `string`
 
@@ -65,7 +65,7 @@ Sudoku 用户的 54 字符凭据（由 `calibox-core keygen sudoku` 生成，不
 
 ## 引用与共享配额
 
-- 多用户入站（`http`、`https`、`socks5`、`mixed`、`naive`、`hy2`、`tuic`、`vless`、`lfp`、`anytls` 和 `sudoku`）使用 `users: [{ user: alice }]`．
+- 多用户入站（`http`、`https`、`socks5`、`mixed`、`naive`、`hy2`、`tuic`、`vless`、`lfp`、`anytls`、`tsubasa` 和 `sudoku`）使用 `users: [{ user: alice }]`．
 - 出站和单账号入站（`ss` 和 `ss2022`）使用 `user: alice`，不能与内联凭据同时使用．
 - 引用同一用户的所有入站和出站共享同一份流量统计和 `traffic-limit`．TCP 和 UDP 的上下行流量合并计算．
 - 每条连接只计一次：入站认证出用户时计入该用户；入站没有用户时，计入所选出站引用的用户．

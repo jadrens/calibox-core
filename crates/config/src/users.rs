@@ -420,7 +420,8 @@ pub(crate) enum Login {
     Hy2,
     Vless,
     Tuic,
-    Anytls,
+    /// Only a password, for AnyTLS and Tsubasa.
+    Password,
     Sudoku,
 }
 
@@ -449,7 +450,7 @@ impl Login {
                 let key = if in_list { "auth" } else { "password" };
                 fields.insert(key.into(), json!(password));
             }
-            Self::Anytls => {
+            Self::Password => {
                 let password = user.password.as_ref().context("user requires a password")?;
                 fields.insert("password".into(), json!(password));
             }
@@ -494,7 +495,7 @@ impl Login {
         enum Identity<'a> {
             Basic(&'a str, &'a str),
             Hy2(&'a str),
-            Anytls(&'a str),
+            Password(&'a str),
             Sudoku([u8; 8]),
             Vless(Uuid),
             Tuic(Uuid),
@@ -511,7 +512,7 @@ impl Login {
             let identity = match self {
                 Self::Basic => Identity::Basic(required("username")?, required("password")?),
                 Self::Hy2 => Identity::Hy2(required("auth")?),
-                Self::Anytls => Identity::Anytls(required("password")?),
+                Self::Password => Identity::Password(required("password")?),
                 Self::Sudoku => {
                     let uid = decode_sudoku_credential(required("credential")?)
                         .with_context(|| format!("invalid credential at users[{index}]"))?;
@@ -722,6 +723,45 @@ mod tests {
         let empty_short_id: User =
             serde_json::from_value(json!({"name":"a","uuid":uuid(1),"short-id":""})).unwrap();
         assert!(Directory::new(&[empty_short_id]).is_ok());
+    }
+
+    #[test]
+    fn tsubasa_takes_the_password_of_a_user() {
+        let records = users();
+        let dir = Directory::new(&records).unwrap();
+        let mut node =
+            json!({"users": [{"user":"a"}, {"name":"x","password":"own"}, {"user":{"id":"beta"}}]});
+        let names = dir
+            .expand("tsubasa", node.as_object_mut().unwrap(), true)
+            .unwrap();
+        assert_eq!(
+            node["users"],
+            json!([
+                {"password":"test-long"}, {"name":"x","password":"own"}, {"password":"test-fallback"}
+            ])
+        );
+        let names: Vec<_> = names.iter().map(Option::as_deref).collect();
+        assert_eq!(names, [Some("a"), None, Some("b")]);
+
+        let mut node = json!({"user": "a"});
+        dir.expand("tsubasa", node.as_object_mut().unwrap(), false)
+            .unwrap();
+        assert_eq!(node, json!({"password":"test-long"}));
+
+        // The password of the node comes first in the protocol and would shift the users.
+        rejected(
+            &dir,
+            "tsubasa",
+            true,
+            json!({"password":"test-x","users":[{"user":"a"}]}),
+        );
+        rejected(&dir, "tsubasa", true, json!({"users":[{"user":"d"}]}));
+        rejected(
+            &dir,
+            "tsubasa",
+            true,
+            json!({"users":[{"user":"a"},{"user":"a"}]}),
+        );
     }
 
     #[test]
