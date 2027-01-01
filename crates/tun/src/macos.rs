@@ -969,24 +969,30 @@ impl RouteRunner for SystemRouteRunner {
     }
 }
 
+/// The gateway and the interface behind which it is.
+type Pin = (IpNet, String);
+type RouteArgs = Vec<String>;
+/// A network, its halves and the gateway that must stay reachable.
+type Split = (IpNet, [IpNet; 2], Option<Pin>);
+
 #[derive(Default)]
 struct LanState {
     closed: bool,
-    pins: Vec<((IpNet, String), Option<Vec<String>>)>,
-    subnets: Vec<(IpNet, Vec<Vec<String>>)>,
+    pins: Vec<(Pin, Option<RouteArgs>)>,
+    subnets: Vec<(IpNet, Vec<RouteArgs>)>,
 }
 
 impl LanState {
     fn reconcile(
         &mut self,
         ifname: &str,
-        wanted: Vec<(IpNet, Option<(IpNet, String)>)>,
+        wanted: Vec<(IpNet, Option<Pin>)>,
         runner: &mut impl RouteRunner,
     ) {
         if self.closed {
             return;
         }
-        let mut splittable: Vec<(IpNet, [IpNet; 2], Option<(IpNet, String)>)> = Vec::new();
+        let mut splittable: Vec<Split> = Vec::new();
         for (net, gw_pin) in wanted {
             let Some(halves) = split_subnet(net) else {
                 continue;
@@ -1017,7 +1023,7 @@ impl LanState {
             keep
         });
 
-        let mut failed_pins: Vec<(IpNet, String)> = Vec::new();
+        let mut failed_pins: Vec<Pin> = Vec::new();
         for (_, _, gw_pin) in &splittable {
             let Some(pin) = gw_pin else {
                 continue;
@@ -1119,7 +1125,7 @@ struct LanRoutes {
 impl LanRoutes {
     #[cfg(target_os = "macos")]
     fn update(&self) {
-        let mut wanted: Vec<(IpNet, Option<(IpNet, String)>)> = Vec::new();
+        let mut wanted: Vec<(IpNet, Option<Pin>)> = Vec::new();
         for &ipv6 in &self.families {
             let Ok(def) = default_route_info(ipv6, &self.ifname) else {
                 continue;
