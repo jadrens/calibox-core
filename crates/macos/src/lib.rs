@@ -1,6 +1,6 @@
 //! macOS-native `networksetup` system proxy integration and `libproc` socket ownership lookup.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub mod process;
 #[cfg(any(target_os = "macos", test))]
 pub mod proxy;

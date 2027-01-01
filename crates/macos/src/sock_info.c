@@ -8,8 +8,8 @@
 
 typedef struct {
     uint8_t kind;        /* 1 = TCP, 2 = UDP */
-    uint8_t local_v6;    /* 0 = IPv4 (4 bytes in local_ip), 1 = IPv6 (16 bytes in local_ip) */
-    uint8_t remote_v6;   /* 0 = IPv4, 1 = IPv6 */
+    uint8_t is_v6;       /* 0 = IPv4 (4 bytes in *_ip), 1 = IPv6 (16 bytes in *_ip) */
+    uint8_t vflags;      /* bit 0 = IPv4 capable, bit 1 = IPv6 capable */
     uint8_t tcp_listen;  /* 1 if TCP state == TSI_S_LISTEN */
     uint16_t local_port; /* host byte order */
     uint16_t remote_port;/* host byte order */
@@ -24,6 +24,7 @@ int calibox_macos_fd_socket(int pid, int32_t fd, calibox_macos_sock_t *out) {
     int rc;
     const struct in_sockinfo *ini;
     uint8_t is_v6;
+    uint8_t vflags = 0;
 
     if (out == NULL) {
         return -1;
@@ -53,6 +54,16 @@ int calibox_macos_fd_socket(int pid, int32_t fd, calibox_macos_sock_t *out) {
     out->local_port = ntohs((uint16_t)ini->insi_lport);
     out->remote_port = ntohs((uint16_t)ini->insi_fport);
 
+    if ((ini->insi_vflag & INI_IPV4) != 0) {
+        vflags |= 1;
+    }
+    if ((ini->insi_vflag & INI_IPV6) != 0) {
+        vflags |= 2;
+    }
+    if (vflags == 0) {
+        vflags = (si.psi.soi_family == AF_INET6) ? 2 : 1;
+    }
+
     if ((ini->insi_vflag & INI_IPV6) != 0 && (ini->insi_vflag & INI_IPV4) == 0) {
         is_v6 = 1;
     } else if ((ini->insi_vflag & INI_IPV4) != 0 && (ini->insi_vflag & INI_IPV6) == 0) {
@@ -61,8 +72,8 @@ int calibox_macos_fd_socket(int pid, int32_t fd, calibox_macos_sock_t *out) {
         is_v6 = (si.psi.soi_family == AF_INET6) ? 1 : 0;
     }
 
-    out->local_v6 = is_v6;
-    out->remote_v6 = is_v6;
+    out->is_v6 = is_v6;
+    out->vflags = vflags;
     if (is_v6) {
         memcpy(out->local_ip, &ini->insi_laddr.ina_6, 16);
         memcpy(out->remote_ip, &ini->insi_faddr.ina_6, 16);
