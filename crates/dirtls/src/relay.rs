@@ -2,14 +2,16 @@ use crate::{guard, probe::Guards};
 use anyhow::Result;
 use calibox_transport::{Handler, Stream};
 use std::{
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    task::{Context, Poll},
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy_buf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, copy_buf},
     net::TcpStream,
     time::timeout,
 };
@@ -136,6 +138,49 @@ where
             res?;
             wait_half_close_idle(first, &activity).await
         }
+    }
+}
+
+/// Drops the first bytes written to it.
+pub(crate) struct SkipStart<S> {
+    inner: S,
+    left: usize,
+}
+
+impl<S> SkipStart<S> {
+    pub(crate) fn new(inner: S, left: usize) -> Self {
+        Self { inner, left }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for SkipStart<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for SkipStart<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let skipped = self.left.min(data.len());
+        if skipped > 0 {
+            self.left -= skipped;
+            return Poll::Ready(Ok(skipped));
+        }
+        Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 

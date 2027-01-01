@@ -65,7 +65,7 @@ Together, the last two rules move each of the four sizes on by one place. Each h
 
 ![How the size of the ECH payload changes](/diagrams/en/dirtls-grease.svg)
 
-The price is that about a quarter of the connections from Chrome use REALITY and take one more round trip. For all rules, see [Padding](/docs/protocols/dirtls/#padding-looking-like-chrome-s-grease).
+The price is that about a quarter of the connections from Chrome use REALITY and take one more round trip. [`ech-overflow: side-channel`](/docs/protocols/dirtls/#side-channel) avoids it by sending what does not fit over another connection. For all rules, see [Padding](/docs/protocols/dirtls/#padding-looking-like-chrome-s-grease).
 
 ## Other protection
 

@@ -10,7 +10,8 @@ use crate::{
         ActivityIo, HalfCloseActivity, is_upstream_reset_error, join_half_close,
         observe_splice_verdict, prefix, split_client_hello,
     },
-    splice::{EchLimit, Identity, Masked},
+    side::SideChannel,
+    splice::{CHROME, EchLimit, EchOverflow, Identity, Masked},
     transport::{Connection, Transport},
     vision::Seed,
     vless, xudp,
@@ -90,6 +91,8 @@ pub(crate) struct RealityOutbound {
     pub(crate) client: RealityClient,
     pub(crate) identity: Option<Arc<Identity>>,
     pub(crate) ech: EchLimit,
+    /// With [`EchOverflow::SideChannel`].
+    pub(crate) side: Option<Arc<SideChannel>>,
     /// Without Vision, REALITY only carries a standard VLESS connection.
     pub(crate) vision: bool,
     pub(crate) seed: Seed,
@@ -185,6 +188,8 @@ enum ProbeStep {
         conn: RealityClientConnection,
         id: [u8; 16],
         response: Vec<u8>,
+        /// The server may not have all of the ClientHello, so it is sent again.
+        again: bool,
     },
     Splice(Vec<u8>),
     /// Nothing was sent yet. The connection goes on with REALITY and an ECH payload of this size.
@@ -478,6 +483,9 @@ impl Outbound {
         } else {
             Duration::from_millis(350)
         };
+        if !wait.is_zero() {
+            self.keep_side_channel(r);
+        }
         if !wait.is_zero()
             && let Ok(result) = timeout(wait, prefix(app, original)).await
         {
@@ -518,7 +526,12 @@ impl Outbound {
         let Some(identity) = &r.identity else {
             return Ok(None);
         };
-        let sealed = match identity.mask(hello_part, host, port, &r.client.public, r.ech) {
+        let mut limit = r.ech;
+        let side = r.side.as_ref().filter(|side| side.is_up());
+        if limit.overflow == EchOverflow::SideChannel && side.is_none() {
+            limit.overflow = EchOverflow::RealityChrome;
+        }
+        let sealed = match identity.mask(hello_part, host, port, &r.client.public, limit) {
             Ok(Masked::Splice(sealed)) => *sealed,
             Ok(Masked::Reality(ech)) => {
                 rec.event("ech_overflow", || format!("payload={ech:?}"));
@@ -526,6 +539,13 @@ impl Outbound {
             }
             Err(_) => return Ok(None),
         };
+        let again = sealed.rest.is_some();
+        if let Some(rest) = sealed.rest {
+            if !side.is_some_and(|side| side.send(&rest)) {
+                return Ok(Some(ProbeStep::Reality(Some(CHROME[0]))));
+            }
+            rec.event("side_channel", || "sent".into());
+        }
         let probe_started = Instant::now();
         upstream.write_all(&sealed.record).await?;
         let (response, kind) = read_probe_server_hello(upstream, PROBE).await;
@@ -545,7 +565,12 @@ impl Outbound {
         {
             let id = sealed.upgrade.vision;
             let conn = RealityClientConnection::in_place(&sealed.record, sealed.upgrade)?;
-            return Ok(Some(ProbeStep::Upgrade { conn, id, response }));
+            return Ok(Some(ProbeStep::Upgrade {
+                conn,
+                id,
+                response,
+                again,
+            }));
         }
         if kind == guard::Kind::Tls13 {
             return Ok(Some(ProbeStep::Splice(response)));
@@ -755,7 +780,12 @@ impl Outbound {
                 Self::probe_upstream(r, &mut upstream, hello_part, host, port, &mut rec).await?
         {
             match step {
-                ProbeStep::Upgrade { conn, id, response } => {
+                ProbeStep::Upgrade {
+                    conn,
+                    id,
+                    response,
+                    again,
+                } => {
                     return self
                         .finish_in_place_upgrade(
                             r,
@@ -768,7 +798,7 @@ impl Outbound {
                             host,
                             port,
                             &original,
-                            trailing,
+                            if again { &original } else { trailing },
                             || {
                                 if let Some(m) = meter
                                     && !original.is_empty()
@@ -919,6 +949,39 @@ impl Outbound {
         Ok(stream)
     }
 
+    /// Opens the side channel, or what is missing of it. The connection at hand does not wait.
+    fn keep_side_channel(&self, r: &RealityOutbound) {
+        let Some(side) = &r.side else {
+            return;
+        };
+        for index in side.wanted() {
+            let (node, side) = (self.clone(), side.clone());
+            tokio::spawn(async move {
+                let opened = timeout(DIAL, node.open_side_channel()).await;
+                // The channel ends when the last clone of the node is gone.
+                drop(node);
+                match opened.map_err(anyhow::Error::from).flatten() {
+                    Ok(stream) => {
+                        tracing::debug!(index, "dirtls side channel open");
+                        side.run(index, stream).await;
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, index, "no dirtls side channel");
+                        side.failed(index);
+                    }
+                }
+            });
+        }
+    }
+
+    async fn open_side_channel(&self) -> Result<vless::VlessStream> {
+        let client = &self.reality_mode().client;
+        let stream = client.connect(self.dial().await?, None).await?;
+        let mut stream = vless::VlessStream::plain(stream);
+        vless::request_side(&mut stream, self.id).await?;
+        Ok(stream)
+    }
+
     async fn relay(
         self,
         mut app: tokio::io::DuplexStream,
@@ -943,7 +1006,12 @@ impl Outbound {
                 Self::probe_upstream(r, &mut upstream, hello_part, host, port, &mut rec).await?
         {
             match step {
-                ProbeStep::Upgrade { conn, id, response } => {
+                ProbeStep::Upgrade {
+                    conn,
+                    id,
+                    response,
+                    again,
+                } => {
                     return self
                         .finish_in_place_upgrade(
                             r,
@@ -956,7 +1024,7 @@ impl Outbound {
                             host,
                             port,
                             &original,
-                            trailing,
+                            if again { &original } else { trailing },
                             || {},
                             &mut rec,
                         )
@@ -1158,6 +1226,11 @@ impl Handler for Outbound {
     fn on_network_changed(&self) {
         self.tunnels.evict_all();
         self.adtp_udp.evict_all();
+        if let OutboundMode::Reality(r) = &self.mode
+            && let Some(side) = &r.side
+        {
+            side.reset();
+        }
         if let OutboundMode::Standard(link) = &self.mode {
             link.on_network_changed();
         }

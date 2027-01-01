@@ -160,6 +160,7 @@ impl InboundRealityConfig {
             xver: self.xver,
             fallbacks,
             recent: Mutex::default(),
+            parts: Default::default(),
             target_templates: TargetTemplateCache::default(),
         })
     }
