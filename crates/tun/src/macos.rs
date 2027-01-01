@@ -1,22 +1,29 @@
 //! macOS utun device, BSD routing (`NET_RT_DUMP2` + `route`), `auto-route-lan`,
 //! and `networksetup` DNS management via `tun-rs` and `calibox-macos`.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
+#[cfg(target_os = "macos")]
+use std::{ffi::CStr, io, mem::size_of};
 use std::{
-    ffi::CStr,
-    fs, io,
-    mem::size_of,
+    fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(target_os = "macos")]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
 use ipnet::IpNet;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "macos")]
 use tun_rs::{AsyncDevice, DeviceBuilder};
 
-use crate::{Config, Stack, lan, outbound::OutboundInterfaces, stack::PacketDevice};
+use crate::{Config, Stack};
+#[cfg(target_os = "macos")]
+use crate::{lan, outbound::OutboundInterfaces, stack::PacketDevice};
 
 const NETWORKSETUP: &str = "/usr/sbin/networksetup";
 const ROUTE: &str = "/sbin/route";
@@ -24,6 +31,7 @@ const IFCONFIG: &str = "/sbin/ifconfig";
 /// Only root can write here, unlike `/tmp`, and it outlives a restart, just as the DNS settings do.
 const DNS_BACKUP_PATH: &str = "/var/db/calibox-tun-dns-backup.json";
 
+#[cfg(target_os = "macos")]
 impl PacketDevice for &AsyncDevice {
     const LOCAL: bool = true;
 
@@ -126,6 +134,7 @@ pub(crate) fn validate(config: &Config) -> Result<Vec<IpNet>> {
     Ok(addresses)
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) async fn open(config: &Config) -> Result<(AsyncDevice, String)> {
     let addresses = validate(config)?;
     let mut builder = DeviceBuilder::new().mtu(config.mtu).enable(true);
@@ -187,6 +196,7 @@ fn run_route(args: &[String]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+#[cfg(target_os = "macos")]
 fn if_name_to_index(name: &str) -> Option<u32> {
     let c_name = std::ffi::CString::new(name).ok()?;
     // SAFETY: `c_name` is a valid NUL-terminated C string.
@@ -194,6 +204,7 @@ fn if_name_to_index(name: &str) -> Option<u32> {
     (idx != 0).then_some(idx)
 }
 
+#[cfg(target_os = "macos")]
 fn if_index_to_name(idx: u32) -> Option<String> {
     let mut buf = [0 as libc::c_char; libc::IFNAMSIZ];
     // SAFETY: `buf` is writable for `IFNAMSIZ` bytes.
@@ -217,6 +228,7 @@ fn darwin_sa_roundup(sa_len: u8) -> usize {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn parse_bsd_netmask(sa: &[u8], family: i32) -> u8 {
     if sa.is_empty() || sa[0] == 0 {
         return 0;
@@ -241,6 +253,7 @@ fn parse_bsd_netmask(sa: &[u8], family: i32) -> u8 {
     prefix
 }
 
+#[cfg(target_os = "macos")]
 fn parse_route_ip(sa: &[u8]) -> Option<(i32, IpAddr)> {
     if sa.len() < 2 {
         return None;
@@ -263,11 +276,13 @@ fn parse_route_ip(sa: &[u8]) -> Option<(i32, IpAddr)> {
     }
 }
 
+#[cfg(target_os = "macos")]
 struct KernelRoute {
     route: lan::Route,
     flags: i32,
 }
 
+#[cfg(target_os = "macos")]
 fn dump_kernel_routes(ipv6: bool) -> Vec<KernelRoute> {
     let family = if ipv6 { libc::AF_INET6 } else { libc::AF_INET };
     let mut mib = [
@@ -392,6 +407,7 @@ fn dump_kernel_routes(ipv6: bool) -> Vec<KernelRoute> {
     out
 }
 
+#[cfg(target_os = "macos")]
 fn routing_table(ipv6: bool, exclude_ifindex: u32) -> Vec<lan::Route> {
     dump_kernel_routes(ipv6)
         .into_iter()
@@ -407,6 +423,7 @@ fn is_split_default_prefix(net: IpNet) -> bool {
     )
 }
 
+#[cfg(target_os = "macos")]
 fn sweep_stale_split_routes(current_ifindex: u32) {
     for ipv6 in [false, true] {
         for entry in dump_kernel_routes(ipv6) {
@@ -519,6 +536,7 @@ fn is_virtual_ifname(name: &str) -> bool {
     name.starts_with("utun") || name.starts_with("tun") || name.starts_with("tap") || name == "lo0"
 }
 
+#[cfg(target_os = "macos")]
 fn default_route_info(ipv6: bool, exclude_ifname: &str) -> Result<DefaultRouteInfo> {
     let exclude_idx = if_name_to_index(exclude_ifname);
     let mut best_unscoped: Option<(Option<IpAddr>, u32, String)> = None;
@@ -762,6 +780,7 @@ impl DnsGuard {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn refresh(&self) {
         if let Ok(active) = calibox_macos::list_active_network_services() {
             self.apply_services(active.into_iter().map(|s| s.name).collect());
@@ -794,6 +813,192 @@ fn compute_tun_dns_ips(nets: &[IpNet], excluded: &[IpNet]) -> Vec<String> {
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RouteAddOutcome {
+    Added,
+    AlreadyExists,
+    Failed,
+}
+
+fn run_route_add(args: &[String]) -> RouteAddOutcome {
+    match run_route_output(args) {
+        Ok(out) if out.status.success() => RouteAddOutcome::Added,
+        Ok(out)
+            if String::from_utf8_lossy(&out.stderr)
+                .to_ascii_lowercase()
+                .contains("file exists") =>
+        {
+            RouteAddOutcome::AlreadyExists
+        }
+        Ok(out) => {
+            tracing::warn!(
+                args = %args.join(" "),
+                stderr = %String::from_utf8_lossy(&out.stderr).trim(),
+                "macOS LAN route add failed"
+            );
+            RouteAddOutcome::Failed
+        }
+        Err(error) => {
+            tracing::warn!(args = %args.join(" "), %error, "macOS LAN route add failed");
+            RouteAddOutcome::Failed
+        }
+    }
+}
+
+fn run_route_del(args: &[String]) {
+    if let Err(error) = run_route(args) {
+        tracing::warn!(args = %args.join(" "), %error, "macOS LAN split-route cleanup failed");
+    }
+}
+
+trait RouteRunner {
+    fn add(&mut self, args: &[String]) -> RouteAddOutcome;
+    fn del(&mut self, args: &[String]);
+}
+
+struct SystemRouteRunner;
+
+impl RouteRunner for SystemRouteRunner {
+    fn add(&mut self, args: &[String]) -> RouteAddOutcome {
+        run_route_add(args)
+    }
+
+    fn del(&mut self, args: &[String]) {
+        run_route_del(args);
+    }
+}
+
+#[derive(Default)]
+struct LanState {
+    pins: Vec<((IpNet, String), Option<Vec<String>>)>,
+    subnets: Vec<(IpNet, Vec<Vec<String>>)>,
+}
+
+impl LanState {
+    fn reconcile(
+        &mut self,
+        ifname: &str,
+        wanted: Vec<(IpNet, Option<(IpNet, String)>)>,
+        runner: &mut impl RouteRunner,
+    ) {
+        let mut splittable: Vec<(IpNet, [IpNet; 2], Option<(IpNet, String)>)> = Vec::new();
+        for (net, gw_pin) in wanted {
+            let Some(halves) = split_subnet(net) else {
+                continue;
+            };
+            if !splittable.iter().any(|(other, _, _)| *other == net) {
+                splittable.push((net, halves, gw_pin));
+            }
+        }
+
+        self.subnets.retain(|(net, undo)| {
+            let keep = splittable.iter().any(|(w, _, _)| w == net);
+            if !keep {
+                for del in undo.iter().rev() {
+                    runner.del(del);
+                }
+                tracing::info!(%net, "TUN no longer takes this LAN network");
+            }
+            keep
+        });
+
+        self.pins.retain(|(pin, undo)| {
+            let keep = splittable
+                .iter()
+                .any(|(_, _, gw_pin)| gw_pin.as_ref() == Some(pin));
+            if !keep && let Some(del) = undo {
+                runner.del(del);
+            }
+            keep
+        });
+
+        let mut failed_pins: Vec<(IpNet, String)> = Vec::new();
+        for (_, _, gw_pin) in &splittable {
+            let Some(pin) = gw_pin else {
+                continue;
+            };
+            if self.pins.iter().any(|(p, _)| p == pin) || failed_pins.contains(pin) {
+                continue;
+            };
+            let (add, del) = route_add_args(pin.0, RouteTarget::Interface(pin.1.clone()));
+            match runner.add(&add) {
+                RouteAddOutcome::Added => self.pins.push((pin.clone(), Some(del))),
+                RouteAddOutcome::AlreadyExists => self.pins.push((pin.clone(), None)),
+                RouteAddOutcome::Failed => failed_pins.push(pin.clone()),
+            }
+        }
+
+        if !failed_pins.is_empty() {
+            self.subnets.retain(|(net, undo)| {
+                let pin_failed = splittable.iter().any(|(w, _, gw_pin)| {
+                    w == net && gw_pin.as_ref().is_some_and(|p| failed_pins.contains(p))
+                });
+                if pin_failed {
+                    for del in undo.iter().rev() {
+                        runner.del(del);
+                    }
+                    tracing::info!(%net, "TUN no longer takes this LAN network");
+                }
+                !pin_failed
+            });
+        }
+
+        for (net, halves, gw_pin) in &splittable {
+            if gw_pin.as_ref().is_some_and(|p| failed_pins.contains(p)) {
+                continue;
+            }
+            if self.subnets.iter().any(|(other, _)| other == net) {
+                continue;
+            }
+            let mut undo = Vec::with_capacity(2);
+            let mut ok = true;
+            for &half in halves {
+                let (add, del) = route_add_args(half, RouteTarget::Interface(ifname.to_owned()));
+                match runner.add(&add) {
+                    RouteAddOutcome::Added => undo.push(del),
+                    RouteAddOutcome::AlreadyExists | RouteAddOutcome::Failed => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                tracing::info!(%net, "TUN takes this LAN network");
+                self.subnets.push((*net, undo));
+            } else {
+                for del in undo.iter().rev() {
+                    runner.del(del);
+                }
+            }
+        }
+
+        self.pins.retain(|(pin, undo)| {
+            let used = self.subnets.iter().any(|(net, _)| {
+                splittable
+                    .iter()
+                    .any(|(w, _, gw_pin)| w == net && gw_pin.as_ref() == Some(pin))
+            });
+            if !used && let Some(del) = undo {
+                runner.del(del);
+            }
+            used
+        });
+    }
+
+    fn clear(&mut self, runner: &mut impl RouteRunner) {
+        for (_, undo) in self.subnets.drain(..) {
+            for del in undo.iter().rev() {
+                runner.del(del);
+            }
+        }
+        for (_, undo) in self.pins.drain(..) {
+            if let Some(del) = undo {
+                runner.del(&del);
+            }
+        }
+    }
+}
+
 /// Captures LAN subnets behind the active physical default interface by splitting
 /// each `/N` prefix into two `/(N+1)` halves pointing to `utun` (BSD forbids
 /// duplicate `(dest, mask)` routes alongside `en0`'s connected route).
@@ -802,10 +1007,11 @@ struct LanRoutes {
     tun_ifindex: u32,
     families: Vec<bool>,
     excluded: Vec<IpNet>,
-    installed: Mutex<Vec<(IpNet, Vec<Vec<String>>)>>,
+    state: Mutex<LanState>,
 }
 
 impl LanRoutes {
+    #[cfg(target_os = "macos")]
     fn update(&self) {
         let mut wanted: Vec<(IpNet, Option<(IpNet, String)>)> = Vec::new();
         for &ipv6 in &self.families {
@@ -824,90 +1030,19 @@ impl LanRoutes {
                 wanted.push((net, gw_pin.clone()));
             }
         }
-
-        let mut installed = self.installed.lock();
-        installed.retain(|(net, undo)| {
-            let keep = wanted.iter().any(|(w, _)| w == net);
-            if !keep {
-                for del in undo.iter().rev() {
-                    if let Err(error) = run_route(del) {
-                        tracing::warn!(%net, %error, "macOS LAN split-route cleanup failed");
-                    }
-                }
-                tracing::info!(%net, "TUN no longer takes this LAN network");
-            }
-            keep
-        });
-
-        for (net, gw_pin) in wanted {
-            if installed.iter().any(|(other, _)| *other == net) {
-                continue;
-            }
-            let Some([half_a, half_b]) = split_subnet(net) else {
-                continue;
-            };
-            let mut undo = Vec::new();
-            let mut ok = true;
-            if let Some((gw_net, phys_if)) = gw_pin {
-                let (add, del) = route_add_args(gw_net, RouteTarget::Interface(phys_if));
-                match run_route_output(&add) {
-                    Ok(out) if out.status.success() => undo.push(del),
-                    Ok(out)
-                        if String::from_utf8_lossy(&out.stderr)
-                            .to_ascii_lowercase()
-                            .contains("file exists") => {}
-                    Ok(out) => {
-                        tracing::warn!(
-                            %net,
-                            stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-                            "failed to pin gateway route before auto-route-lan"
-                        );
-                        ok = false;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%net, %error, "failed to pin gateway route before auto-route-lan");
-                        ok = false;
-                    }
-                }
-            }
-            if ok {
-                for half in [half_a, half_b] {
-                    let (add, del) =
-                        route_add_args(half, RouteTarget::Interface(self.ifname.clone()));
-                    match run_route(&add) {
-                        Ok(_) => undo.push(del),
-                        Err(error) => {
-                            tracing::warn!(%half, %error, "cannot route LAN split-subnet into utun");
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-            }
-            if ok {
-                tracing::info!(%net, "TUN takes this LAN network");
-                installed.push((net, undo));
-            } else {
-                for del in undo.iter().rev() {
-                    let _ = run_route(del);
-                }
-            }
-        }
+        self.state
+            .lock()
+            .reconcile(&self.ifname, wanted, &mut SystemRouteRunner);
     }
 }
 
 impl Drop for LanRoutes {
     fn drop(&mut self) {
-        for (_, undo) in self.installed.get_mut().drain(..) {
-            for del in undo.iter().rev() {
-                if let Err(error) = run_route(del) {
-                    tracing::warn!(%error, "macOS LAN split-route cleanup failed");
-                }
-            }
-        }
+        self.state.get_mut().clear(&mut SystemRouteRunner);
     }
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 pub(crate) struct Routes {
     undo: Vec<Vec<String>>,
@@ -917,6 +1052,7 @@ pub(crate) struct Routes {
     dns: Option<Arc<DnsGuard>>,
 }
 
+#[cfg(target_os = "macos")]
 struct OutboundState {
     ifname: String,
     need_v4: bool,
@@ -924,6 +1060,7 @@ struct OutboundState {
     initial: OutboundInterfaces,
 }
 
+#[cfg(target_os = "macos")]
 fn resolve_outbound(ifname: &str, need_v4: bool, need_v6: bool) -> OutboundInterfaces {
     let lookup = |ipv6| {
         default_route_info(ipv6, ifname)
@@ -936,6 +1073,7 @@ fn resolve_outbound(ifname: &str, need_v4: bool, need_v6: bool) -> OutboundInter
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Routes {
     fn add(&mut self, args: Vec<String>, del_args: Vec<String>) -> Result<()> {
         run_route(&args)?;
@@ -1003,7 +1141,7 @@ impl Routes {
                 tun_ifindex,
                 families: families.into_iter().flatten().collect(),
                 excluded: excluded.clone(),
-                installed: Mutex::default(),
+                state: Mutex::default(),
             });
             routes.lan = Some(lan);
         }
@@ -1174,6 +1312,7 @@ impl Routes {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for Routes {
     fn drop(&mut self) {
         // Restore DNS and LAN routes before removing main split routes.
@@ -1212,6 +1351,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn validate_checks_utun_name_stack_fd_and_auto_route_lan() {
         let mut cfg = Config {
@@ -1264,6 +1404,7 @@ mod tests {
         assert!(split_subnet("2001:db8::1/128".parse().unwrap()).is_none());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn routing_table_is_readable_on_macos() {
         let table = routing_table(false, u32::MAX);
@@ -1337,5 +1478,104 @@ mod tests {
             "1.1.1.1".into(),
             "8.8.8.8".into()
         ]));
+    }
+
+    #[test]
+    fn lan_routes_keeps_shared_gateway_pin_and_moves_it_across_interfaces() {
+        use std::collections::BTreeMap;
+
+        // Simulates BSD's single-(dest, mask) kernel routing table: `route add` returns
+        // AlreadyExists when a prefix is already present, and `route delete` removes it
+        // only when the target interface matches.
+        #[derive(Default)]
+        struct FakeRouteTable {
+            routes: BTreeMap<String, String>,
+        }
+
+        impl RouteRunner for FakeRouteTable {
+            fn add(&mut self, args: &[String]) -> RouteAddOutcome {
+                // ["-n", "add", (optional "-inet6"), "-net", cidr, "-interface", iface]
+                let net_pos = args.iter().position(|a| a == "-net").unwrap();
+                let cidr = &args[net_pos + 1];
+                let iface = &args[net_pos + 3];
+                if self.routes.contains_key(cidr) {
+                    return RouteAddOutcome::AlreadyExists;
+                }
+                self.routes.insert(cidr.clone(), iface.clone());
+                RouteAddOutcome::Added
+            }
+
+            fn del(&mut self, args: &[String]) {
+                let net_pos = args.iter().position(|a| a == "-net").unwrap();
+                let cidr = &args[net_pos + 1];
+                let iface = &args[net_pos + 3];
+                if self.routes.get(cidr) == Some(iface) {
+                    self.routes.remove(cidr);
+                }
+            }
+        }
+
+        let mut table = FakeRouteTable::default();
+        let mut state = LanState::default();
+        let gw: IpNet = "192.168.1.1/32".parse().unwrap();
+        let net_a: IpNet = "10.0.0.0/8".parse().unwrap();
+        let net_b: IpNet = "192.168.1.0/24".parse().unwrap();
+
+        // Both LAN subnets share the same default gateway pin on en0.
+        state.reconcile(
+            "utun7",
+            vec![
+                (net_a, Some((gw, "en0".into()))),
+                (net_b, Some((gw, "en0".into()))),
+            ],
+            &mut table,
+        );
+        assert_eq!(
+            table.routes.get("192.168.1.1/32").map(String::as_str),
+            Some("en0")
+        );
+        assert_eq!(
+            table.routes.get("10.0.0.0/9").map(String::as_str),
+            Some("utun7")
+        );
+        assert_eq!(
+            table.routes.get("192.168.1.0/25").map(String::as_str),
+            Some("utun7")
+        );
+
+        // First subnet disappears while second subnet still needs the gateway pin.
+        state.reconcile("utun7", vec![(net_b, Some((gw, "en0".into())))], &mut table);
+        assert!(!table.routes.contains_key("10.0.0.0/9"));
+        assert!(!table.routes.contains_key("10.128.0.0/9"));
+        assert_eq!(
+            table.routes.get("192.168.1.1/32").map(String::as_str),
+            Some("en0"),
+            "shared gateway pin must remain while 192.168.1.0/24 is still routed into utun"
+        );
+        assert_eq!(
+            table.routes.get("192.168.1.0/25").map(String::as_str),
+            Some("utun7")
+        );
+
+        // Default route switches from en0 to en1 on the same LAN subnet.
+        state.reconcile("utun7", vec![(net_b, Some((gw, "en1".into())))], &mut table);
+        assert_eq!(
+            table.routes.get("192.168.1.1/32").map(String::as_str),
+            Some("en1"),
+            "gateway pin must move to the new default physical interface"
+        );
+
+        // Teardown removes both split routes and our gateway pin, but preserves external pins.
+        state.clear(&mut table);
+        assert!(table.routes.is_empty());
+
+        table.routes.insert("192.168.1.1/32".into(), "en1".into());
+        state.reconcile("utun7", vec![(net_b, Some((gw, "en1".into())))], &mut table);
+        state.clear(&mut table);
+        assert_eq!(
+            table.routes.get("192.168.1.1/32").map(String::as_str),
+            Some("en1"),
+            "pre-existing external gateway route must not be deleted"
+        );
     }
 }
