@@ -459,6 +459,9 @@ impl PoolInner {
             accept_stream_tx.clone(),
         );
         mux.set_stream_limits(config.max_streams, config.max_streams);
+        if config.sockets > 1 {
+            mux.grow_windows_slowly();
+        }
         let mut opening = Opening::new(
             cid,
             config.zero_rtt(),

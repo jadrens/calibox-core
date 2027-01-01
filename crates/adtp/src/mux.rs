@@ -827,6 +827,8 @@ pub struct StreamMuxer {
     peer_stream_window: u64,
     local_conn_window: u64,
     max_conn_window: u64,
+    /// What a new stream is offered first. 0 lets its window grow step by step.
+    opening_window: u64,
     conn_recv_max_offset: u64,
     /// Sum of every stream's receive high-water mark: what the peer has charged against
     /// `conn_recv_max_offset` so far.
@@ -898,6 +900,11 @@ impl StreamMuxer {
             peer_stream_window: peer_stream_window.max(16 * 1024),
             local_conn_window: conn_win,
             max_conn_window: max_conn_win,
+            opening_window: if max_conn_win >= ROOMY_CONNECTION {
+                OPENING_WINDOW
+            } else {
+                0
+            },
             conn_recv_max_offset: conn_win,
             conn_recv_total: 0,
             local_max_streams: u64::MAX,
@@ -925,6 +932,12 @@ impl StreamMuxer {
     pub fn set_stream_limits(&mut self, local_max: u64, peer_max: u64) {
         self.local_max_streams = local_max.max(1);
         self.peer_max_streams = peer_max.max(1);
+    }
+
+    /// Let windows grow step by step. With several sockets the peer has to learn the rate of
+    /// every route, and much room from the start makes it overfill their queues.
+    pub(crate) fn grow_windows_slowly(&mut self) {
+        self.opening_window = 0;
     }
 
     /// Snapshot of flow-control headroom and queued send bytes for diagnostic tracing.
@@ -1326,7 +1339,7 @@ impl StreamMuxer {
         }
         // The connection has to hold more than one stream may take.
         let roomier = (2 * largest).min(self.max_conn_window);
-        if self.max_conn_window >= ROOMY_CONNECTION && roomier > self.local_conn_window {
+        if self.opening_window > 0 && roomier > self.local_conn_window {
             self.local_conn_window = roomier;
             self.tx_notify.notify_one();
         }
@@ -1351,9 +1364,7 @@ impl StreamMuxer {
 
     fn new_stream(&self, id: u64) -> StreamState {
         let mut st = StreamState::new(id, self.local_stream_window, self.peer_stream_window);
-        if self.max_conn_window >= ROOMY_CONNECTION {
-            st.opening_window = OPENING_WINDOW;
-        }
+        st.opening_window = self.opening_window;
         st
     }
 
@@ -2025,6 +2036,14 @@ mod tests {
     #[tokio::test]
     async fn opening_window_needs_a_roomy_connection() {
         let (mut mux, _accept_rx) = test_mux(1 << 20, 256 << 10);
+        let _stream = mux.open_stream();
+        assert!(offers(&mut mux).is_empty());
+    }
+
+    #[tokio::test]
+    async fn windows_grow_slowly_with_several_sockets() {
+        let (mut mux, _accept_rx) = test_mux(4 << 20, 1 << 20);
+        mux.grow_windows_slowly();
         let _stream = mux.open_stream();
         assert!(offers(&mut mux).is_empty());
     }
