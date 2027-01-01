@@ -43,17 +43,23 @@ pub const MAX_EARLY: usize = 64 * 1024;
 
 pub type Ticket = [u8; TICKET_LEN];
 
-/// The tickets that a server gave out, each with the index of its user.
+/// The tickets that a server gave out.
 #[derive(Default)]
-pub struct Tickets {
-    inner: Mutex<(HashMap<Ticket, usize>, VecDeque<(Ticket, Instant)>)>,
+pub struct Tickets(Mutex<Issued>);
+
+#[derive(Default)]
+struct Issued {
+    /// The index of the user of each ticket.
+    users: HashMap<Ticket, usize>,
+    /// The oldest first.
+    order: VecDeque<(Ticket, Instant)>,
 }
 
 impl Tickets {
     pub fn issue(&self, user: usize) -> Ticket {
         let mut ticket = [0; TICKET_LEN];
         OsRng.fill_bytes(&mut ticket);
-        let (users, order) = &mut *self.inner.lock();
+        let Issued { users, order } = &mut *self.0.lock();
         while order
             .front()
             .is_some_and(|(_, at)| order.len() >= MAX_TICKETS || at.elapsed() > LIFETIME)
@@ -69,7 +75,7 @@ impl Tickets {
 
     /// The user of a ticket, which is not valid any more after this.
     pub fn take(&self, ticket: &Ticket) -> Option<usize> {
-        let (users, order) = &mut *self.inner.lock();
+        let Issued { users, order } = &mut *self.0.lock();
         let at = order.iter().position(|(known, _)| known == ticket)?;
         let (_, issued) = order.remove(at)?;
         let user = users.remove(ticket)?;
@@ -333,7 +339,7 @@ mod tests {
         }
         assert_eq!(tickets.take(&oldest), None);
         assert_eq!(tickets.take(&next), Some(2));
-        let (users, order) = &*tickets.inner.lock();
+        let Issued { users, order } = &*tickets.0.lock();
         assert_eq!(users.len(), order.len());
     }
 }
