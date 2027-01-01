@@ -59,6 +59,8 @@ outbounds:
     # interface-name: eth0                      # Bind outbound physical NIC to bypass local TUN
     # bind-address: '192.0.2.10'                # Bind outbound source IP
     # routing-mark: 255                         # Outbound SO_MARK routing mark
+    # ext:                                      # Settings beyond the Tsubasa protocol. Default: none
+    #   send-earlydata: false                   # Send data in the first packet when reconnecting. Default: false
 ```
 
 A Tsubasa v2 outbound (experimental; only in packages with `-noncommercial` in the name and builds compiled with `--features tsubasa`, not for commercial use). Uses rateless GF(256) stripe streams without single-packet retransmission. Does not support `dialer-proxy`.
@@ -138,3 +140,26 @@ Idle timeout in seconds (default `120`), keepalive interval in seconds (`0` disa
 **`via` / `via-password`**: `string`
 
 Upstream Tsubasa carry-relay `host:port` and password, matching a relay server's `carry-listen` and `carry-password`.
+
+**`ext`**: [`object`](#ext)
+
+Settings beyond the Tsubasa protocol. Optional.
+
+## `ext`
+
+```yaml
+ext:
+  send-earlydata: false                   # Send data in the first packet when reconnecting. Default: false
+```
+
+Settings beyond the Tsubasa protocol, which the official Tsubasa does not support. Both ends must enable them. If only one does, the connection works as normal Tsubasa.
+
+**`send-earlydata`**: `boolean`
+
+Whether to skip the handshake when reconnecting and send data in the first packet. Default: `false`. The first connection still uses a normal handshake. On later ones, the first reply arrives after about one round trip with `transport: udp`. `faketcp` still needs its TCP handshake first.
+
+If the server does not know the ticket, for example after a restart, the client falls back to a normal handshake and sends the data again. Nothing is lost or duplicated, but this one connection is slower.
+
+A normal handshake is still used through a `via` relay, and for `look: quic` or `look: tls` over FakeTCP, because a TLS connection has to begin with a `ClientHello`.
+
+With `look: quic`, such a connection has no QUIC handshake. It looks like an existing QUIC connection that moved to another port.
