@@ -1462,7 +1462,15 @@ mod tests {
         };
         assert!(verified.client_mlkem_ek.is_none());
         let flight = build_server_flight(&verified, &[0x5a; 108], &[2340]).unwrap();
-        let done = client.on_rx_bytes(&flight.wire_bytes).unwrap().unwrap();
+        // The first answers follow the flight, and a segment may end within one.
+        let record = |byte| [&[0x17, 3, 3, 0, 40][..], &[byte; 40]].concat();
+        let (one, two) = (record(1), record(2));
+        let bytes = [&flight.wire_bytes[..], &one, &two[..20]].concat();
+        let done = client.on_rx_bytes(&bytes).unwrap().unwrap();
+        assert_eq!(client.take_trailing_app_bodies(), [[1; 40]]);
+        let mut rest = client.take_deframer();
+        rest.push(&two[20..]).unwrap();
+        assert!(matches!(rest.pop_record(), PoppedRecord::Record { body, .. } if body == [2; 40]));
         assert_eq!(done.reply_adtp_pkt, [0x5a; 108]);
         assert_eq!(done.hybrid_secret, flight.hybrid_secret);
         assert_ne!(done.hybrid_secret[32..], [0; 32]);
