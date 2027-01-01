@@ -208,7 +208,7 @@ async fn a_lost_part_costs_no_second_connection() -> Result<()> {
 #[tokio::test]
 async fn without_a_side_channel_reality_carries_the_largest_payload() -> Result<()> {
     let setup = Setup::new(modern()).await?;
-    setup.side().failed();
+    setup.side().failed(0);
     assert_eq!(setup.flow(240).await?, 144);
     assert_eq!(setup.connections(), 1);
     Ok(())

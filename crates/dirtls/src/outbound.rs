@@ -541,7 +541,7 @@ impl Outbound {
         };
         let again = sealed.rest.is_some();
         if let Some(rest) = sealed.rest {
-            if !side.is_some_and(|side| side.send(rest)) {
+            if !side.is_some_and(|side| side.send(&rest)) {
                 return Ok(Some(ProbeStep::Reality(Some(CHROME[0]))));
             }
             rec.event("side_channel", || "sent".into());
@@ -949,30 +949,29 @@ impl Outbound {
         Ok(stream)
     }
 
-    /// Opens the side channel if it is missing. The connection at hand does not wait for it.
+    /// Opens the side channel, or what is missing of it. The connection at hand does not wait.
     fn keep_side_channel(&self, r: &RealityOutbound) {
-        let Some(side) = r.side.clone().filter(|side| side.wanted()) else {
+        let Some(side) = &r.side else {
             return;
         };
-        let node = self.clone();
-        tokio::spawn(async move {
-            let opened = timeout(DIAL, node.open_side_channel()).await;
-            // The channel ends when the last clone of the node is gone.
-            drop(node);
-            match opened
-                .map_err(anyhow::Error::from)
-                .and_then(|opened| opened)
-            {
-                Ok(stream) => {
-                    tracing::debug!("dirtls side channel open");
-                    side.run(stream).await;
+        for index in side.wanted() {
+            let (node, side) = (self.clone(), side.clone());
+            tokio::spawn(async move {
+                let opened = timeout(DIAL, node.open_side_channel()).await;
+                // The channel ends when the last clone of the node is gone.
+                drop(node);
+                match opened.map_err(anyhow::Error::from).flatten() {
+                    Ok(stream) => {
+                        tracing::debug!(index, "dirtls side channel open");
+                        side.run(index, stream).await;
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, index, "no dirtls side channel");
+                        side.failed(index);
+                    }
                 }
-                Err(error) => {
-                    tracing::debug!(%error, "no dirtls side channel, using REALITY");
-                    side.failed();
-                }
-            }
-        });
+            });
+        }
     }
 
     async fn open_side_channel(&self) -> Result<vless::VlessStream> {

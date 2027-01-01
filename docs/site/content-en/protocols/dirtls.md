@@ -223,6 +223,7 @@ With `ech-overflow: side-channel`, connections with a payload of `240` bytes are
 - The server waits for up to `1` second. Without the rest, it upgrades the connection to REALITY in place, and the client sends the whole `ClientHello` again without a new connection.
 - Only connections with a valid hidden block wait. Those of probers still go to `target` at once.
 - The side channel is an ordinary REALITY connection of the same user. It opens in the background when the node has a connection to carry, which does not wait for it. The server answers once it has found the `ClientHello` that a part belongs to. Without an answer within `10` seconds, the client closes the side channel and waits `30` seconds before it tries again, later up to 10 minutes.
+- An answer that takes much longer than usual means that a packet was lost. From then on, each part is sent twice, and four times after another loss. Every copy has a side channel of its own, and the first one to arrive is enough. Once the line is calm, the number goes back to one in steps. Copies within one TCP connection would all wait for the lost packet, hence the separate connections.
 - Both connections have to reach the same server process. Do not use it behind a load balancer with several servers.
 - The price is one more long-lived connection. It sends data at almost the same time as a new connection starts, so an observer might link the two.
 

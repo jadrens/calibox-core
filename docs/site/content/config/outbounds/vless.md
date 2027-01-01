@@ -576,7 +576,7 @@ DirTLS 的共享密钥，两端必须一致．`dirtls.enable: true` 时必填．
 超过 `max-ech` 时的处理．默认为 `reality-chrome`．
 
 - `reality-chrome`：改用 REALITY 连接，外观与 Chrome 相同，ECH 载荷为 Chrome 的最小长度 `144`．应用不是 Chrome（例如 Firefox），或 ECH 载荷不是 Chrome 的长度时，也改用 REALITY，载荷为 Chrome 四种长度中随机的一种．
-- `side-channel`：照常拼接，载荷同样为 `144` 字节，不多一次往返．放不下的部分经另一条 REALITY 连接发送．该连接由客户端对每个节点保持一条，节点 5 分钟没有流量时关闭．连接尚未建立或已断开时，按 `reality-chrome` 处理．需要服务端支持．见[专用连接](/docs/protocols/dirtls/#zhuan-yong-lian-jie-side-channel)．
+- `side-channel`：照常拼接，载荷同样为 `144` 字节，不多一次往返．放不下的部分经另一条 REALITY 连接发送．该连接由客户端对每个节点保持一条，丢包时增加到最多四条以发送冗余包，节点 5 分钟没有流量时关闭．连接尚未建立或已断开时，按 `reality-chrome` 处理．需要服务端支持．见[专用连接](/docs/protocols/dirtls/#zhuan-yong-lian-jie-side-channel)．
 - `ignore`：照常拼接，不受 `max-ech` 限制．少一次往返，但会出现 Chrome 没有的长度．
 
 这两项只用于出站．无论如何设置，放不进 `32` 字节的目标都改用 REALITY，例如很长的域名．
