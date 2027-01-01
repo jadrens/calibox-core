@@ -29,6 +29,7 @@ pub(crate) struct SampleOptions {
     pub client_ver: Option<String>,
     /// ECH payload size in the application's ClientHello.
     pub app_ech: Option<usize>,
+    pub ech_overflow: Option<EchOverflow>,
     /// Answers strangers instead of a target; see [`sample_full`].
     pub http_target: Option<HttpTargetConfig>,
 }
@@ -45,6 +46,7 @@ impl Default for SampleOptions {
             ver_limit: None,
             client_ver: None,
             app_ech: None,
+            ech_overflow: None,
             http_target: None,
         }
     }
@@ -114,6 +116,7 @@ fn sample_full(
                 dirtls: Dirtls {
                     enable: true,
                     secret: Some(secret.clone()),
+                    ech_overflow: opts.ech_overflow,
                     ..Default::default()
                 },
                 vision_seed: None,
@@ -1032,6 +1035,11 @@ fn reality_flow_and_ext() {
             EchOverflow::RealityChrome,
         ),
         (
+            json!({ "ech-overflow": "side-channel" }),
+            240,
+            EchOverflow::SideChannel,
+        ),
+        (
             json!({ "max-ech": 400, "ech-overflow": "ignore" }),
             400,
             EchOverflow::Ignore,
@@ -1042,6 +1050,7 @@ fn reality_flow_and_ext() {
             unreachable!()
         };
         assert_eq!(reality.ech, EchLimit { max, overflow }, "{options}");
+        assert_eq!(reality.side.is_some(), overflow == EchOverflow::SideChannel);
         let server = reality_server(with(options.clone()), json!({}));
         assert_eq!(server.is_ok(), options == json!({}), "{options}");
     }

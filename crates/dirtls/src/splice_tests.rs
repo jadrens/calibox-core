@@ -224,3 +224,47 @@ fn large_payloads_follow_the_limit() -> Result<()> {
     }
     Ok(())
 }
+
+/// The largest payload leaves with the smallest size, and the other ones as they always do.
+#[test]
+fn a_cut_payload_is_put_together_again() -> Result<()> {
+    let pair = Pair::new()?;
+    let limit = |max| EchLimit {
+        max,
+        overflow: EchOverflow::SideChannel,
+    };
+    for (app, max, wire, missing) in [
+        (144, 240, 176, 0),
+        (176, 240, 208, 0),
+        (208, 240, 240, 0),
+        (240, 240, 144, 128),
+        (208, 208, 144, 96),
+        (176, 144, 144, 64),
+    ] {
+        let hello = hello(Some(app), Some(NAME))?;
+        let Masked::Splice(sealed) = pair.mask(&hello, NAME, 443, limit(max))? else {
+            bail!("not spliced")
+        };
+        assert_eq!(payload(&sealed.record)?, wire);
+        let mut opened = pair.open(&sealed.record)?;
+        assert_eq!((&*opened.host, opened.port), (NAME, 443));
+        let rest = sealed.rest.map(|part| {
+            assert_eq!(Some(part.key), opened.cut);
+            part.rest
+        });
+        assert_eq!(rest.as_ref().map_or(0, Vec::len), missing);
+        if let Some(rest) = rest {
+            assert!(opened.original != hello);
+            opened.complete(&rest)?;
+        }
+        assert!(opened.cut.is_none() && opened.original == hello);
+    }
+    // A name that does not fit still gets the size that the payload leads to.
+    let long = format!("{}.example", "q7x".repeat(20));
+    for (app, wire) in [(208, 240), (240, 144)] {
+        let hello = hello(Some(app), Some(&long))?;
+        let masked = pair.mask(&hello, &long, 443, limit(240))?;
+        assert!(matches!(masked, Masked::Reality(Some(size)) if size == wire));
+    }
+    Ok(())
+}

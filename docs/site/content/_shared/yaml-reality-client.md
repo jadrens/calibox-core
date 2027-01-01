@@ -14,5 +14,5 @@ flow: xtls-rprx-vision                  # Vision．xtls-rprx-vision-udp443 放�
 #     enable: false                     # 启用 DirTLS．默认：false
 #     secret: '<DirTLS secret>'         # 与服务端相同．启用 DirTLS 时必填
 #     max-ech: 240                      # 拼接后 ECH 载荷的最大字节数．默认：240
-#     ech-overflow: reality-chrome      # 超过时的处理．reality-chrome | ignore．默认：reality-chrome
+#     ech-overflow: reality-chrome      # 超过时的处理．reality-chrome | side-channel | ignore．默认：reality-chrome
 #   <!-- quote: yaml-vision-seed -->

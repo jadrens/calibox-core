@@ -65,7 +65,7 @@ ECH 是 TLS 的扩展，用来加密 `ClientHello` 中的域名．为了避免�
 
 ![ECH 载荷长度的变化](/diagrams/dirtls-grease.svg)
 
-代价是来自 Chrome 的连接约有四分之一要改用 REALITY，多一次往返．完整规则见[补包策略](/docs/protocols/dirtls/#bu-bao-ce-lve-mo-ni-chrome-de-grease)．
+代价是来自 Chrome 的连接约有四分之一要改用 REALITY，多一次往返．[`ech-overflow: side-channel`](/docs/protocols/dirtls/#zhuan-yong-lian-jie-side-channel) 可以省掉它，做法是把放不下的部分改用另一条连接发送．完整规则见[补包策略](/docs/protocols/dirtls/#bu-bao-ce-lve-mo-ni-chrome-de-grease)．
 
 ## 其他防护
 

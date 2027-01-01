@@ -7,7 +7,8 @@ use crate::{
         CachedTemplate, TargetTemplateCache, finish_server_flight1, read_probe_server_hello,
         server_hello,
     },
-    relay::{close_gracefully, copy_bidirectional_half_close, relay_tls},
+    relay::{SkipStart, close_gracefully, copy_bidirectional_half_close, relay_tls},
+    side,
     splice::{Identity, Member},
     transport::{self, Connection, Transport},
     vision::Seed,
@@ -65,6 +66,7 @@ pub(crate) struct RealityServer {
     pub(crate) identity: Option<Identity>,
     pub(crate) private: StaticSecret,
     pub(crate) recent: Mutex<HashMap<[u8; 32], Instant>>,
+    pub(crate) parts: side::Parts,
     pub(crate) tags: HashMap<[u8; 2], Member>,
     pub(crate) reality: RealityServerConfig,
     pub(crate) cover: Cover,
@@ -282,6 +284,12 @@ impl Server {
             ServerMode::Reality(r) => Self::validate_reality_with(r, bytes),
             ServerMode::Standard(_) => anyhow::bail!("expected a REALITY server"),
         }
+    }
+
+    /// Whether clients may use DirTLS.
+    pub(crate) fn splices(&self) -> bool {
+        matches!(&self.mode, ServerMode::Reality(r) if r.identity.is_some())
+            && self.decryption.is_none()
     }
 
     pub(crate) fn fallbacks(&self) -> &[fallback::FallbackRule] {
@@ -707,16 +715,25 @@ impl Server {
             let client_alpns = hello::extract_alpns(hello_bytes);
             if self.decryption.is_none()
                 && let Some(identity) = &r.identity
-                && let Ok(opened) = identity.open(hello_bytes, &r.private, &r.tags)
+                && let Ok(mut opened) = identity.open(hello_bytes, &r.private, &r.tags)
                 && Self::remember(r, opened.nonce).is_ok()
             {
                 let deadline = tokio::time::Instant::now() + SPLICE_ANSWER;
                 let mut open = handler.open_tcp(Flow::new(
-                    Target::new(opened.host, opened.port),
+                    Target::new(opened.host.clone(), opened.port),
                     Origin::new(inbound, source).user(opened.user),
                 ));
-                let session = tokio::select! {
-                    session = timeout_at(deadline, &mut open) => session,
+                // The target is dialed while the end of the ClientHello is on its way.
+                let cut = opened.cut;
+                let rest = async {
+                    match cut {
+                        Some(key) => r.parts.take(opened.user, key, side::WAIT).await,
+                        None => None,
+                    }
+                };
+                let both = async { tokio::join!(timeout_at(deadline, &mut open), rest) };
+                let (session, rest) = tokio::select! {
+                    both = both => both,
                     () = client_left(&client) => {
                         tracing::debug!("client left before its target answered");
                         return Ok(());
@@ -728,10 +745,15 @@ impl Server {
                     .find(|user| user.index == opened.user)
                     .and_then(|user| user.seed.clone())
                     .context("a dirtls user needs Vision")?;
+                let complete = match rest {
+                    Some(rest) => opened.complete(&rest).is_ok(),
+                    None => cut.is_none(),
+                };
                 let (id, keys) = (opened.upgrade.vision, opened.upgrade);
                 let (mut stream, close) = match session {
-                    Ok(Ok(session)) => session,
-                    // The target failed, or it is still being dialed.
+                    Ok(Ok(session)) if complete => session,
+                    // The target failed, or it is still being dialed. Or the end of the ClientHello
+                    // is missing.
                     session => {
                         let transport = Self::upgrade_in_place(client, hello_bytes, keys).await;
                         let (session, transport) = match (session, transport) {
@@ -751,7 +773,10 @@ impl Server {
                         let transport = transport?;
                         return close
                             .run_until_cancelled(async {
-                                stream.write_all(&opened.original).await?;
+                                // Otherwise the client sends it again.
+                                if cut.is_none() {
+                                    stream.write_all(&opened.original).await?;
+                                }
                                 vless::upgraded(transport, stream, id, seed, false, &[]).await
                             })
                             .await
@@ -778,6 +803,9 @@ impl Server {
                         // it sent an alert or nothing: a second connection would get the
                         // same answer, and the client reads this one through Vision.
                         let transport = Self::upgrade_in_place(client, hello_bytes, keys).await?;
+                        // The client cannot know that its ClientHello was complete.
+                        let again = cut.map_or(0, |_| opened.original.len());
+                        let stream = SkipStart::new(stream, again);
                         vless::upgraded(transport, stream, id, seed, false, &response).await
                     })
                     .await
@@ -861,6 +889,7 @@ impl Server {
                                 .serve(source, inbound, handler, user)
                                 .await
                         }
+                        vless::AcceptOutcome::Side(user) => r.parts.serve(stream, user).await,
                         vless::AcceptOutcome::Standard(user, cmd) => {
                             Self::serve_command(stream, user, cmd, source, inbound, handler).await
                         }

@@ -208,7 +208,23 @@ The hidden block makes the payload longer. A size that Chrome never uses, or one
 
 - The size on the line only depends on the original one. If a domain is too long for the hidden block, the first three sizes use REALITY as well, but still with `32` more bytes, so that no size becomes too common.
 - A connection that uses REALITY instead takes one more round trip, and Vision still hides the traces of TLS in TLS. This is about a quarter of the connections from Chrome.
-- This is the default. [`max-ech` and `ech-overflow`](/docs/config/outbounds/vless/#transport-config-ext) change it. `ech-overflow: ignore` uses DirTLS even if the size is too large or not one of Chrome's, but can send sizes that Chrome never uses, such as `272` bytes, which are easier to recognize.
+- This is the default. [`max-ech` and `ech-overflow`](/docs/config/outbounds/vless/#transport-config-ext) change it. `ech-overflow: ignore` uses DirTLS even if the size is too large or not one of Chrome's, but can send sizes that Chrome never uses, such as `272` bytes, which are easier to recognize. `ech-overflow: side-channel` uses DirTLS for `240` bytes as well, see the next section.
+
+### Side channel
+
+With `ech-overflow: side-channel`, connections with a payload of `240` bytes are spliced too. They still have `144` bytes on the line, so the shares of the four sizes stay the same:
+
+| Where | What |
+| --- | --- |
+| ECH payload of the connection | The `32`-byte hidden block and the first `112` bytes of the application's payload |
+| Side channel | The first `16` bytes of the hidden block as a name, the last `128` bytes of the application's payload, and padding of a random size |
+
+- The client sends on the side channel first and then sends the `ClientHello`. The server dials the origin as soon as it has opened the hidden block, and waits for the rest at the same time. It sends the `ClientHello` to the origin once it has both parts, in whichever order they arrive.
+- The server waits for up to `1` second. Without the rest, it upgrades the connection to REALITY in place, and the client sends the whole `ClientHello` again without a new connection.
+- Only connections with a valid hidden block wait. Those of probers still go to `target` at once.
+- The side channel is an ordinary REALITY connection of the same user. It opens in the background when the node has a connection to carry, which does not wait for it. The server answers once it has found the `ClientHello` that a part belongs to. Without an answer within `10` seconds, the client closes the side channel and waits `30` seconds before it tries again, later up to 10 minutes.
+- Both connections have to reach the same server process. Do not use it behind a load balancer with several servers.
+- The price is one more long-lived connection. It sends data at almost the same time as a new connection starts, so an observer might link the two.
 
 ### Circuit breaker
 
