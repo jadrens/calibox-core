@@ -27,7 +27,8 @@ outbounds:
     server: edge.example.org                    # 域名或 IP．必填
     port: 443                                   # 1-65535．必填
     # servers: ['edge2.example.org:443']        # 备用服务器地址列表（host:port）
-    password: '<password>'                      # 共享口令．必填
+    password: '<password>'                      # 共享口令．没有 user 时必填
+    # user: alice                               # 代替 password，引用顶层 users
     # transport: udp                            # udp | faketcp | auto（faketcp 仅限 Linux 与 Windows x86_64）．默认：udp
     # allow-udp: true                           # 转发 UDP．默认：true
     # pq: true                                  # ML-KEM-768 后量子密钥升级．默认：true
@@ -76,7 +77,11 @@ Tsubasa v2 出站（实验特性，只有文件名带 `-noncommercial` 的安装
 
 **`password`**: `string`
 
-预共享口令（经 Argon2id 派生会话密钥）．必填，不能为空．
+预共享口令（经 Argon2id 派生会话密钥）．必填，不能为空，也可以改用 `user`．
+
+**`user`**: `string` | `object`
+
+引用顶层 [`users`](/docs/config/users/) 中的用户，使用其 `password`．可选，不能与 `password` 同时使用．
 
 **`transport`**: `string`
 

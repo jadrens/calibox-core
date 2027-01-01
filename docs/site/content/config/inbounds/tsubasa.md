@@ -29,6 +29,7 @@ inbounds:
     # users:                                    # 多用户凭据列表
     #   - name: alice
     #     password: '<password>'
+    #   - user: bob                             # 或引用顶层 users
     # transport: udp                            # udp | faketcp | auto（faketcp/auto 仅限 Linux）．默认：udp
     # ports: '15300-15310'                      # 额外多端口列表或区间（最多 64 个端口）
     # workers: 1                                # Linux SO_REUSEPORT 接收协程数．默认：1
@@ -79,7 +80,7 @@ Tsubasa v2 入站（实验特性，只有文件名带 `-noncommercial` 的安装
 
 **`password` / `users`**: `string` / `对象列表`
 
-共享口令或多用户列表，至少配置其中之一，口令不能为空．`users` 中每一项包含 `password` 与可选的 `name`．
+共享口令或多用户列表，至少配置其中之一，口令不能为空．`users` 中每一项包含 `password` 与可选的 `name`，或者用 `user` 引用顶层 [`users`](/docs/config/users/)，使用其 `password`．引用顶层用户时不能再设置 `password` 共享口令．
 
 **`transport`**: `string`
 

@@ -27,7 +27,8 @@ outbounds:
     server: edge.example.org                    # Domain or IP. Required
     port: 443                                   # 1-65535. Required
     # servers: ['edge2.example.org:443']        # Fallback server addresses (host:port)
-    password: '<password>'                      # Shared password. Required
+    password: '<password>'                      # Shared password. Required without user
+    # user: alice                               # Instead of password, refers to the top-level users
     # transport: udp                            # udp | faketcp | auto (faketcp is Linux and Windows x86_64 only). Default: udp
     # allow-udp: true                           # Relay inner UDP. Default: true
     # pq: true                                  # ML-KEM-768 post-quantum upgrade. Default: true
@@ -76,7 +77,11 @@ Primary server host or IP, port (`1–65535`), and optional fallback `host:port`
 
 **`password`**: `string`
 
-Shared password (session keys derived via Argon2id). Required and must not be empty.
+Shared password (session keys derived via Argon2id). Required unless `user` is set, and must not be empty.
+
+**`user`**: `string` | `object`
+
+Refers to a user of the top-level [`users`](/docs/config/users/) and uses their `password`. Optional. Cannot be combined with `password`.
 
 **`transport`**: `string`
 
