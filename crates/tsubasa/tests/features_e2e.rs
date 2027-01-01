@@ -687,6 +687,168 @@ async fn open_streams_go_on_after_their_flow_is_cut_e2e() {
     one(LookMode::Quic).await;
 }
 
+/// A server whose path takes `DELAY` each way.
+const DELAY: Duration = Duration::from_millis(100);
+
+async fn far(server: SocketAddr) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = front.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut flows: HashMap<SocketAddr, Arc<tokio::net::UdpSocket>> = HashMap::new();
+        let mut later = tokio::task::JoinSet::new();
+        let mut buf = vec![0u8; 65_536];
+        while let Ok((n, client)) = front.recv_from(&mut buf).await {
+            if let Entry::Vacant(place) = flows.entry(client) {
+                let sock = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                sock.connect(server).await.unwrap();
+                place.insert(Arc::clone(&sock));
+                let front = Arc::clone(&front);
+                later.spawn(async move {
+                    let mut buf = vec![0u8; 65_536];
+                    loop {
+                        let Ok(n) = sock.recv(&mut buf).await else {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                            continue;
+                        };
+                        let (front, data) = (Arc::clone(&front), buf[..n].to_vec());
+                        tokio::spawn(async move {
+                            tokio::time::sleep(DELAY).await;
+                            let _ = front.send_to(&data, client).await;
+                        });
+                    }
+                });
+            }
+            let (sock, data) = (Arc::clone(&flows[&client]), buf[..n].to_vec());
+            later.spawn(async move {
+                tokio::time::sleep(DELAY).await;
+                let _ = sock.send(&data).await;
+            });
+        }
+    });
+    (addr, task)
+}
+
+/// How long a new stream takes to its first answer, and that its data arrives once.
+async fn first_answer(outbound: &Outbound, echo: SocketAddr) -> Duration {
+    let began = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut s = outbound.connect(make_flow(echo)).await.unwrap();
+        s.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        s.read_exact(&mut buf).await.unwrap();
+        let took = began.elapsed();
+        assert_eq!(&buf, b"ping");
+        s.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        s.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty(), "the data came more than once");
+        took
+    })
+    .await
+    .expect("no answer")
+}
+
+/// The next connection, once the client has a ticket. A slow machine takes longer to get it.
+async fn next_answer(outbound: &Outbound, echo: SocketAddr, by_ticket: bool) -> Duration {
+    for tries in 1.. {
+        tokio::time::sleep(DELAY * 5 * tries).await;
+        outbound.on_network_changed();
+        let next = first_answer(outbound, echo).await;
+        if next < DELAY * 3 || !by_ticket || tries == 5 {
+            return next;
+        }
+    }
+    unreachable!()
+}
+
+async fn early_data(listen: SocketAddr, server: Inbound, client: Proxy, by_ticket: bool) {
+    let what = format!(
+        "{:?}, obfs {}, server {:?}",
+        client.look, client.obfs, server.ext
+    );
+    let (echo, echo_task) = spawn_tcp_echo().await;
+    let serve = || {
+        let handler = Arc::new(EchoHandler { udp_echo: None });
+        let name = "early-in".to_owned();
+        tokio::spawn(prepare_with_interface(listen, name, server.clone(), None, handler).unwrap())
+    };
+    let task = serve();
+    let (addr, relay) = far(listen).await;
+    let outbound = Outbound::new(Proxy {
+        server: "127.0.0.1".into(),
+        port: addr.port(),
+        ..client
+    })
+    .unwrap();
+
+    let first = first_answer(&outbound, echo).await;
+    assert!(first >= DELAY * 4, "{what}: {first:?} without a ticket");
+    for _ in 0..2 {
+        let next = next_answer(&outbound, echo, by_ticket).await;
+        println!("{what}: {first:?}, then {next:?}");
+        assert_eq!(next < DELAY * 3, by_ticket, "{what}: {next:?}");
+    }
+
+    // The server forgets its tickets.
+    tokio::time::sleep(DELAY * 5).await;
+    outbound.on_network_changed();
+    task.abort();
+    let _ = task.await;
+    let task = serve();
+    let after = first_answer(&outbound, echo).await;
+    println!("{what}: {after:?} after a restart");
+    assert!(
+        after >= DELAY * 4 && after < DELAY * 20,
+        "{what}: {after:?}"
+    );
+    let next = next_answer(&outbound, echo, by_ticket).await;
+    assert_eq!(next < DELAY * 3, by_ticket, "{what}: {next:?}");
+
+    task.abort();
+    relay.abort();
+    echo_task.abort();
+}
+
+async fn early_data_with(look: LookMode, obfs: bool, server_ext: bool) {
+    let password = "early-test-pw".to_owned();
+    let ext = |send_earlydata| calibox_tsubasa::Ext { send_earlydata };
+    let server = Inbound {
+        password: Some(password.clone()),
+        look,
+        obfs,
+        ext: ext(server_ext),
+        ..Default::default()
+    };
+    let client = Proxy {
+        password,
+        look,
+        obfs,
+        ext: ext(true),
+        ..Default::default()
+    };
+    early_data(pick_udp_port(), server, client, server_ext).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_data_needs_no_handshake_e2e() {
+    early_data_with(LookMode::None, false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_data_with_obfs_e2e() {
+    early_data_with(LookMode::None, true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_data_with_look_quic_e2e() {
+    early_data_with(LookMode::Quic, false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_data_the_server_does_not_want_e2e() {
+    early_data_with(LookMode::Quic, false, false).await;
+}
+
 struct KillOnDrop(std::process::Child);
 
 impl Drop for KillOnDrop {

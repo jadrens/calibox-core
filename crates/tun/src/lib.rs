@@ -12,11 +12,11 @@ pub mod checksum;
 pub mod icmp;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod inherited;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 mod lan;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod linux;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod macos;
 pub mod nat;
 #[cfg(any(target_os = "linux", target_os = "android"))]

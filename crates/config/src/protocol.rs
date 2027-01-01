@@ -193,7 +193,7 @@ pub static PROTOCOLS: &[Protocol] = &[
         ..proxy("tuic", "TUIC")
     },
     Protocol {
-        login: Some(Login::Anytls),
+        login: Some(Login::Password),
         encrypts: |_| true,
         resolve_paths: paths::tls_node,
         ..proxy("anytls", "AnyTLS")
@@ -213,6 +213,7 @@ pub static PROTOCOLS: &[Protocol] = &[
     },
     Protocol {
         network: Network::Udp,
+        login: Some(Login::Password),
         encrypts: |_| true,
         resolve_paths: paths::tsubasa,
         ..proxy("tsubasa", "Tsubasa")

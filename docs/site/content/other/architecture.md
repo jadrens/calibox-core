@@ -100,11 +100,19 @@ sc.exe start calibox-core
 sc.exe control calibox-core paramchange   # 热重载配置（等价 SIGHUP）
 ```
 
+## macOS 权限与平台边界
+
+| 功能 | macOS 行为 |
+| --- | --- |
+| 普通入站（端口 `>= 1024`）、`interface-name`（`IP_BOUND_IF`/`IPV6_BOUND_IF`）、`proxy.system-proxy`（`networksetup`）、`PF_ROUTE` 网络变化与休眠唤醒监听、`PROCESS-NAME`/`PROCESS-PATH`/`UID`/`GID`（经 `libproc` 查询当前用户进程）、经 `direct` 出站的 ping、HY2 与 ADTP 用户态 UDP BBR/Brutal | 无需 root |
+| 特权端口（`< 1024`）、`proxy.tun`（`utun`、`stack: smoltcp`、`NET_RT_DUMP2`/`route`、`auto-route-lan`、`networksetup` DNS 接管）、其他用户进程名 | 需要 `root`（`sudo`） |
+| `lfp` 入站、`adtp-ftcp`/`adtp-ftcp-tls`、`tsubasa` `faketcp`、`tcp-congestion`、`tproxy`、`linux.auto-redirect`、`routing-mark`/`FWMARK` | 不支持（`tsubasa` `auto` 自动固定为 UDP；其余通过 `config.on-unprivileged` 报错或降级） |
+
 ## 构建
 
 release profile 设置了 `lto = "thin"`、`codegen-units = 1` 和 `strip = "symbols"`．本地测试可以用 `--profile release-fast`，它不做 LTO，编译更快．
 
-发布版由 `tools/release/build.sh <目标>` 构建，目标为 `linux`、`windows` 或 `android` 加上 `-x86_64` 或 `-arm64`．推送与 `VERSION` 一致的标签（如 `alpha-v0.1.5`）会构建、测试并发布全部目标．每个目标都有两种包：不带后缀的不含 `tsubasa`，可以商用；带 `-noncommercial` 的包含它，不可商用．下面的命令用于手动构建．
+发布版由 `tools/release/build.sh <目标>` 构建，目标为 `linux`、`macos`、`windows` 或 `android` 加上 `-x86_64` 或 `-arm64`．推送与 `VERSION` 一致的标签（如 `alpha-v0.1.6`）会构建、测试并发布全部目标．每个目标都有两种包：不带后缀的不含 `tsubasa`，可以商用；带 `-noncommercial` 的包含它，不可商用．下面的命令用于手动构建．
 
 ```sh
 # 静态 Linux x86-64 musl，不依赖 glibc
@@ -113,6 +121,12 @@ systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% 
   env REALGCC=/usr/bin/gcc CC_x86_64_unknown_linux_musl=musl-gcc \
   TARGET_LD="/usr/bin/musl-gcc -static -Wl,--defsym=_dl_find_object=0" \
   cargo build --release --locked --target x86_64-unknown-linux-musl --bin calibox-core -j 12
+```
+
+```sh
+# macOS Apple Silicon / Intel（参考 examples/macos.yaml）
+tools/release/build.sh macos-arm64 standard
+tools/release/build.sh macos-x86_64 standard
 ```
 
 ```sh

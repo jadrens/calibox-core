@@ -7,6 +7,9 @@
 //! - `X25519MLKEM768` (`0x11ec`) performs a real post-quantum hybrid key exchange
 //!   (`aws_lc_rs::kem::ML_KEM_768` + `X25519`) producing a 64-byte shared secret that is both
 //!   used to encrypt the server handshake flight and mixed into ADTP `SessionKeys`.
+//! - With TCP Fast Open the `ClientHello` has to fit into the `SYN`. An ML-KEM key does not, so
+//!   that it offers only `X25519` then, as Chrome does with the hybrid turned off. The keys still
+//!   depend on the PSK.
 //! - Server authentication runs a 4-byte AES check followed by full 128-bit ChaCha20-Poly1305
 //!   verification across all configured PSKs (continuing on accidental 4-byte fast-check
 //!   collisions) and checks timestamp + 3-bucket replay cache BEFORE executing `ML-KEM-768`
@@ -41,6 +44,7 @@ const EXT_KEY_SHARE: u16 = 0x0033;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
 const EXT_GREASE_ECH: u16 = 0xfe0d;
 const GROUP_X25519MLKEM768: u16 = 0x11ec;
+const GROUP_X25519: u16 = 0x001d;
 
 const MLKEM768_EK_LEN: usize = 1184;
 const MLKEM768_CT_LEN: usize = 1088;
@@ -130,7 +134,8 @@ pub(crate) struct VerifiedClientHello {
     pub(crate) client_random: [u8; 32],
     pub(crate) session_id: Vec<u8>,
     pub(crate) cipher_suite: u16,
-    pub(crate) client_mlkem_ek: Vec<u8>,
+    /// Not in a hello that had to fit into a SYN.
+    pub(crate) client_mlkem_ek: Option<Vec<u8>>,
     pub(crate) client_x25519_pk: [u8; 32],
     pub(crate) inner_adtp_pkt: Vec<u8>,
     /// Whether the client asked to fill holes.
@@ -317,7 +322,7 @@ impl EchKeyRing {
                 client_random: parsed.client_random,
                 session_id: parsed.session_id.to_vec(),
                 cipher_suite: parsed.cipher_suite,
-                client_mlkem_ek: parsed.mlkem_ek.to_vec(),
+                client_mlkem_ek: parsed.mlkem_ek.map(<[u8]>::to_vec),
                 client_x25519_pk: parsed.x25519_pk,
                 inner_adtp_pkt,
                 refill,
@@ -333,7 +338,7 @@ struct ParsedClientHello<'a> {
     client_random: [u8; 32],
     session_id: &'a [u8],
     cipher_suite: u16,
-    mlkem_ek: &'a [u8],
+    mlkem_ek: Option<&'a [u8]>,
     x25519_pk: [u8; 32],
     ech_slot: Range<usize>,
 }
@@ -407,6 +412,7 @@ fn parse_client_hello_fields(hello: &[u8]) -> Option<ParsedClientHello<'_>> {
     let mut sni: Option<&str> = None;
     let mut has_tls13 = false;
     let mut hybrid_share: Option<&[u8]> = None;
+    let mut x25519_share: Option<[u8; X25519_KEY_LEN]> = None;
     let mut ech_slot: Option<Range<usize>> = None;
 
     while pos < hello.len() {
@@ -456,6 +462,8 @@ fn parse_client_hello_fields(hello: &[u8]) -> Option<ParsedClientHello<'_>> {
                             return None;
                         }
                         hybrid_share = Some(kbytes);
+                    } else if group == GROUP_X25519 {
+                        x25519_share = Some(kbytes.try_into().ok()?);
                     }
                 }
             }
@@ -484,9 +492,13 @@ fn parse_client_hello_fields(hello: &[u8]) -> Option<ParsedClientHello<'_>> {
     if !has_tls13 {
         return None;
     }
-    let hybrid = hybrid_share?;
-    let (mlkem_ek, x25519_slice) = hybrid.split_at(MLKEM768_EK_LEN);
-    let x25519_pk: [u8; 32] = x25519_slice.try_into().ok()?;
+    let (mlkem_ek, x25519_pk) = match hybrid_share {
+        Some(hybrid) => {
+            let (mlkem_ek, x25519) = hybrid.split_at(MLKEM768_EK_LEN);
+            (Some(mlkem_ek), x25519.try_into().ok()?)
+        }
+        None => (None, x25519_share?),
+    };
     Some(ParsedClientHello {
         sni,
         client_random,
@@ -559,7 +571,8 @@ fn flight_aad(tag: &[u8], client_random: &[u8; 32], server_random: &[u8; 32]) ->
 pub(crate) struct PreparedServerKex {
     pub(crate) server_random: [u8; 32],
     pub(crate) hybrid_secret: [u8; 64],
-    mlkem_ct: Vec<u8>,
+    /// If the client offered ML-KEM.
+    mlkem_ct: Option<Vec<u8>>,
     srv_x25519_pk: [u8; 32],
 }
 
@@ -573,16 +586,23 @@ pub(crate) struct ServerFlight {
 /// Executes real `X25519MLKEM768` encapsulation + `X25519` ECDH and samples a fresh RFC 8446
 /// `ServerHello.random` for an authenticated `ClientHello`.
 pub(crate) fn prepare_server_kex(verified: &VerifiedClientHello) -> Result<PreparedServerKex> {
-    let ek = kem::EncapsulationKey::new(&kem::ML_KEM_768, &verified.client_mlkem_ek)
-        .map_err(|_| AdtpError::Crypto("invalid client ML-KEM-768 encapsulation key".into()))?;
-    let (mlkem_ct, mlkem_ss) = ek
-        .encapsulate()
-        .map_err(|_| AdtpError::Crypto("ML-KEM-768 encapsulation failed".into()))?;
+    let mut hybrid_secret = [0u8; 64];
+    let mlkem_ct = match &verified.client_mlkem_ek {
+        Some(ek) => {
+            let ek = kem::EncapsulationKey::new(&kem::ML_KEM_768, ek).map_err(|_| {
+                AdtpError::Crypto("invalid client ML-KEM-768 encapsulation key".into())
+            })?;
+            let (mlkem_ct, mlkem_ss) = ek
+                .encapsulate()
+                .map_err(|_| AdtpError::Crypto("ML-KEM-768 encapsulation failed".into()))?;
+            hybrid_secret[..32].copy_from_slice(mlkem_ss.as_ref());
+            Some(mlkem_ct.as_ref().to_vec())
+        }
+        None => None,
+    };
     let (srv_x25519_sk, srv_x25519_pk) = x25519_generate()?;
     let x25519_ss = x25519_agree(&srv_x25519_sk, &verified.client_x25519_pk)?;
 
-    let mut hybrid_secret = [0u8; 64];
-    hybrid_secret[..32].copy_from_slice(mlkem_ss.as_ref());
     hybrid_secret[32..].copy_from_slice(&x25519_ss);
 
     let mut server_random = [0u8; 32];
@@ -596,7 +616,7 @@ pub(crate) fn prepare_server_kex(verified: &VerifiedClientHello) -> Result<Prepa
     Ok(PreparedServerKex {
         server_random,
         hybrid_secret,
-        mlkem_ct: mlkem_ct.as_ref().to_vec(),
+        mlkem_ct,
         srv_x25519_pk,
     })
 }
@@ -622,12 +642,16 @@ pub(crate) fn build_prepared_server_flight(
     sh_exts.extend_from_slice(&2u16.to_be_bytes());
     sh_exts.extend_from_slice(&[0x03, 0x04]);
 
-    let ks_body_len = 2 + 2 + HYBRID_SERVER_SHARE_LEN;
+    let (group, share_len) = match &prepared.mlkem_ct {
+        Some(_) => (GROUP_X25519MLKEM768, HYBRID_SERVER_SHARE_LEN),
+        None => (GROUP_X25519, X25519_KEY_LEN),
+    };
+    let ks_body_len = 2 + 2 + share_len;
     sh_exts.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());
     sh_exts.extend_from_slice(&(ks_body_len as u16).to_be_bytes());
-    sh_exts.extend_from_slice(&GROUP_X25519MLKEM768.to_be_bytes());
-    sh_exts.extend_from_slice(&(HYBRID_SERVER_SHARE_LEN as u16).to_be_bytes());
-    sh_exts.extend_from_slice(&prepared.mlkem_ct);
+    sh_exts.extend_from_slice(&group.to_be_bytes());
+    sh_exts.extend_from_slice(&(share_len as u16).to_be_bytes());
+    sh_exts.extend_from_slice(prepared.mlkem_ct.as_deref().unwrap_or_default());
     sh_exts.extend_from_slice(&prepared.srv_x25519_pk);
 
     let sh_body_len = 2 + 32 + 1 + verified.session_id.len() + 2 + 1 + 2 + sh_exts.len();
@@ -774,7 +798,8 @@ pub(crate) struct ClientHandshakeDone {
 
 enum ClientPhase {
     WaitingServerHello {
-        mlkem_dk: kem::DecapsulationKey,
+        /// If ML-KEM was offered.
+        mlkem_dk: Option<kem::DecapsulationKey>,
         x25519_sk: [u8; 32],
     },
     ReadingEncryptedFlight {
@@ -808,11 +833,13 @@ pub(crate) struct ClientHandshake {
 }
 
 impl ClientHandshake {
+    /// Without `post_quantum`, the hello leaves room for data in one segment.
     pub(crate) fn new(
         psk: &[u8; 32],
         sni: &str,
         first_adtp_pkt: &[u8],
         refill: bool,
+        post_quantum: bool,
         now_ms: u64,
     ) -> Result<Self> {
         if first_adtp_pkt.is_empty() {
@@ -838,11 +865,14 @@ impl ClientHandshake {
         rand::rngs::OsRng.fill_bytes(&mut session_id);
 
         let (x25519_sk, x25519_pk) = x25519_generate()?;
-        let mlkem_dk = kem::DecapsulationKey::generate(&kem::ML_KEM_768)
+        let mlkem_dk = post_quantum
+            .then(|| kem::DecapsulationKey::generate(&kem::ML_KEM_768))
+            .transpose()
             .map_err(|_| AdtpError::Crypto("failed to generate ML-KEM-768 keypair".into()))?;
         let mlkem_ek = mlkem_dk
-            .encapsulation_key()
-            .and_then(|ek| ek.key_bytes())
+            .as_ref()
+            .map(|dk| dk.encapsulation_key().and_then(|ek| ek.key_bytes()))
+            .transpose()
             .map_err(|_| AdtpError::Crypto("failed to serialize ML-KEM-768 public key".into()))?;
 
         let (mut hello, ech_slot) = chrome_client_hello_ech_slot(
@@ -850,7 +880,7 @@ impl ClientHandshake {
             &session_id,
             &x25519_pk,
             sni,
-            mlkem_ek.as_ref(),
+            mlkem_ek.as_ref().map(|key| key.as_ref()),
             ech_payload_len,
         )
         .map_err(AdtpError::Io)?;
@@ -918,6 +948,11 @@ impl ClientHandshake {
         std::mem::take(&mut self.trailing_app_bodies)
     }
 
+    /// With the beginning of a record whose rest is still to come.
+    pub(crate) fn take_deframer(&mut self) -> RecordDeframer {
+        std::mem::take(&mut self.deframer)
+    }
+
     /// Feeds contiguous in-order TCP bytes from the server and returns `Ok(Some(done))` once the
     /// full server handshake flight has been verified and consumed.
     pub(crate) fn on_rx_bytes(&mut self, bytes: &[u8]) -> Result<Option<ClientHandshakeDone>> {
@@ -982,14 +1017,14 @@ impl ClientHandshake {
         }
 
         match &mut self.phase {
-            ClientPhase::WaitingServerHello { .. } => {
+            ClientPhase::WaitingServerHello { mlkem_dk, .. } => {
                 if content_type != CONTENT_HANDSHAKE {
                     return Err(AdtpError::Wire(
                         "expected TLS Handshake record for ServerHello".into(),
                     ));
                 }
                 let (server_random, mlkem_ct, srv_x25519_pk) =
-                    parse_server_hello(&body, &self.session_id)?;
+                    parse_server_hello(&body, &self.session_id, mlkem_dk.is_some())?;
                 let ClientPhase::WaitingServerHello {
                     mlkem_dk,
                     x25519_sk,
@@ -1006,12 +1041,14 @@ impl ClientHandshake {
                     unreachable!()
                 };
 
-                let mlkem_ss = mlkem_dk
-                    .decapsulate(mlkem_ct.into())
-                    .map_err(|_| AdtpError::Crypto("ML-KEM-768 decapsulation failed".into()))?;
-                let x25519_ss = x25519_agree(&x25519_sk, &srv_x25519_pk)?;
                 let mut hybrid_secret = [0u8; 64];
-                hybrid_secret[..32].copy_from_slice(mlkem_ss.as_ref());
+                if let Some(mlkem_dk) = mlkem_dk {
+                    let mlkem_ss = mlkem_dk
+                        .decapsulate(mlkem_ct.into())
+                        .map_err(|_| AdtpError::Crypto("ML-KEM-768 decapsulation failed".into()))?;
+                    hybrid_secret[..32].copy_from_slice(mlkem_ss.as_ref());
+                }
+                let x25519_ss = x25519_agree(&x25519_sk, &srv_x25519_pk)?;
                 hybrid_secret[32..].copy_from_slice(&x25519_ss);
 
                 let aead = derive_server_flight_aead(
@@ -1153,9 +1190,11 @@ impl ClientHandshake {
     }
 }
 
+/// The random, the ML-KEM ciphertext, which is empty if it was not offered, and the X25519 key.
 fn parse_server_hello<'a>(
     sh: &'a [u8],
     expected_session_id: &[u8; 32],
+    post_quantum: bool,
 ) -> Result<([u8; 32], &'a [u8], [u8; 32])> {
     let err = |m: &'static str| AdtpError::Wire(m.into());
     let mut pos = 0usize;
@@ -1195,6 +1234,11 @@ fn parse_server_hello<'a>(
         return Err(err("ServerHello extensions length mismatch"));
     }
 
+    let (want_group, want_len) = if post_quantum {
+        (GROUP_X25519MLKEM768, HYBRID_SERVER_SHARE_LEN)
+    } else {
+        (GROUP_X25519, X25519_KEY_LEN)
+    };
     let mut has_tls13 = false;
     let mut hybrid_share: Option<&'a [u8]> = None;
     while pos < sh.len() {
@@ -1218,11 +1262,8 @@ fn parse_server_hello<'a>(
                     usize::from(take_u16(ebody, &mut p).ok_or_else(|| err("truncated key_share"))?);
                 let kbytes =
                     take_slice(ebody, &mut p, klen).ok_or_else(|| err("truncated key_share"))?;
-                if p != ebody.len()
-                    || group != GROUP_X25519MLKEM768
-                    || klen != HYBRID_SERVER_SHARE_LEN
-                {
-                    return Err(err("ServerHello key_share is not X25519MLKEM768"));
+                if p != ebody.len() || group != want_group || klen != want_len {
+                    return Err(err("ServerHello key_share is not of the offered group"));
                 }
                 hybrid_share = Some(kbytes);
             }
@@ -1234,7 +1275,7 @@ fn parse_server_hello<'a>(
         return Err(err("ServerHello missing supported_versions TLS 1.3"));
     }
     let share = hybrid_share.ok_or_else(|| err("ServerHello missing key_share"))?;
-    let (mlkem_ct, x25519_raw) = share.split_at(MLKEM768_CT_LEN);
+    let (mlkem_ct, x25519_raw) = share.split_at(share.len() - X25519_KEY_LEN);
     let srv_x25519_pk: [u8; 32] = x25519_raw.try_into().unwrap();
     Ok((server_random, mlkem_ct, srv_x25519_pk))
 }
@@ -1279,6 +1320,11 @@ impl TxHandshakeStream {
 
     pub(crate) fn total_len(&self) -> u32 {
         self.buf.len() as u32
+    }
+
+    /// The most that one segment holds.
+    pub(crate) fn mss(&self) -> usize {
+        self.mss
     }
 
     /// Returns all segments not yet fully covered by `acked_offset` (`peer_ack - (isn + 1)`),
@@ -1384,7 +1430,8 @@ pub(crate) fn fuzz_entry(data: &[u8]) {
         }
     }
     let _ = parse_client_hello_fields(data);
-    let _ = parse_server_hello(data, &[0x33; 32]);
+    let _ = parse_server_hello(data, &[0x33; 32], true);
+    let _ = parse_server_hello(data, &[0x33; 32], false);
     let mut asm = RxByteAssembler::new();
     if data.len() >= 4 {
         let off = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) & 0xffff;
@@ -1397,6 +1444,50 @@ mod tests {
     use super::*;
     use crate::config::CipherSuite;
     use crate::crypto::{SessionKeys, generate_x25519_keypair};
+
+    #[test]
+    fn a_hello_for_a_syn_is_small_and_works() {
+        let (psk, now) = ([0x4b; 32], 1_790_000_000_000);
+        let hello = vec![0xa5; 154];
+        let name = "www.example.com";
+        let mut client = ClientHandshake::new(&psk, name, &hello, true, false, now).unwrap();
+        let record = client.client_hello_record().to_vec();
+        assert!(record.len() < 780, "{} bytes", record.len());
+
+        let mut replay = TlsReplayCache::new(30_000, 256, now);
+        let PeekVerdict::Authenticated(verified) =
+            EchKeyRing::new(&[psk]).authenticate_client_hello(&record, &mut replay, now)
+        else {
+            panic!("expected Authenticated");
+        };
+        assert!(verified.client_mlkem_ek.is_none());
+        let flight = build_server_flight(&verified, &[0x5a; 108], &[2340]).unwrap();
+        // The first answers follow the flight, and a segment may end within one.
+        let record = |byte| [&[0x17, 3, 3, 0, 40][..], &[byte; 40]].concat();
+        let (one, two) = (record(1), record(2));
+        let bytes = [&flight.wire_bytes[..], &one, &two[..20]].concat();
+        let done = client.on_rx_bytes(&bytes).unwrap().unwrap();
+        assert_eq!(client.take_trailing_app_bodies(), [[1; 40]]);
+        let mut rest = client.take_deframer();
+        rest.push(&two[20..]).unwrap();
+        assert!(matches!(rest.pop_record(), PoppedRecord::Record { body, .. } if body == [2; 40]));
+        assert_eq!(done.reply_adtp_pkt, [0x5a; 108]);
+        assert_eq!(done.hybrid_secret, flight.hybrid_secret);
+        assert_ne!(done.hybrid_secret[32..], [0; 32]);
+        assert_eq!(done.hybrid_secret[..32], [0; 32]);
+
+        // A client that offered ML-KEM does not do without it.
+        let mut client = ClientHandshake::new(&psk, name, &hello, true, true, now).unwrap();
+        let record = client.client_hello_record().to_vec();
+        let PeekVerdict::Authenticated(mut verified) =
+            EchKeyRing::new(&[psk]).authenticate_client_hello(&record, &mut replay, now)
+        else {
+            panic!("expected Authenticated");
+        };
+        verified.client_mlkem_ek = None;
+        let flight = build_server_flight(&verified, &[0x5a; 108], &[2340]).unwrap();
+        assert!(client.on_rx_bytes(&flight.wire_bytes).is_err());
+    }
 
     #[test]
     fn handshake_succeeds_across_mss_loss_reordering_duplication_and_target_profiles() {
@@ -1414,7 +1505,8 @@ mod tests {
                 let now = 1_790_000_000_000 + (u64::from(mss) * 10) + i as u64;
                 let refill = i == 0;
                 let mut client =
-                    ClientHandshake::new(&psk, "www.example.com", &adtp_ch, refill, now).unwrap();
+                    ClientHandshake::new(&psk, "www.example.com", &adtp_ch, refill, true, now)
+                        .unwrap();
 
                 // Verify Chrome 155 exact record size (`1955 - 176 + ech_payload_len`).
                 let ch_len = client.client_hello_record().len();
@@ -1558,7 +1650,7 @@ mod tests {
         let mut replay = TlsReplayCache::new(30_000, 128, now);
 
         let client =
-            ClientHandshake::new(&psk, "www.example.com", &[1, 2, 3, 4], false, now).unwrap();
+            ClientHandshake::new(&psk, "www.example.com", &[1, 2, 3, 4], false, true, now).unwrap();
         let ch = client.client_hello_record().to_vec();
 
         // 1. Out-of-window timestamps (past and future) are rejected without consuming replay slot.
@@ -1599,7 +1691,7 @@ mod tests {
         let srv_flight = build_server_flight(&verified, &[9, 8, 7], &[512]).unwrap();
         for tamper_off in [20, 200, srv_flight.wire_bytes.len() - 480] {
             let mut c2 =
-                ClientHandshake::new(&psk, "www.example.com", &[1, 2, 3, 4], false, now + 1)
+                ClientHandshake::new(&psk, "www.example.com", &[1, 2, 3, 4], false, true, now + 1)
                     .unwrap();
             let PeekVerdict::Authenticated(v2) =
                 ring.authenticate_client_hello(c2.client_hello_record(), &mut replay, now + 1)
@@ -1625,7 +1717,8 @@ mod tests {
         let now = 1_790_000_100_000;
         let mut replay = TlsReplayCache::new(30_000, 64, now);
         let client =
-            ClientHandshake::new(&psk_later, "cdn.example.net", &[0xaa; 64], false, now).unwrap();
+            ClientHandshake::new(&psk_later, "cdn.example.net", &[0xaa; 64], false, true, now)
+                .unwrap();
 
         let PeekVerdict::Authenticated(verified) =
             ring.authenticate_client_hello(client.client_hello_record(), &mut replay, now)

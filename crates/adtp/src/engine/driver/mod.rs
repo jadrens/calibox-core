@@ -113,6 +113,7 @@ pub(super) struct ConnDriver {
     pub(super) carrier: Arc<dyn PacketCarrier>,
     /// The path being worked on. The others wait in `parked`, see [`Self::select`].
     path: Box<Path>,
+    #[allow(clippy::vec_box)]
     parked: Vec<Box<Path>>,
     /// The 5-tuple of the packet being processed.
     rx_link: Link,
@@ -203,6 +204,9 @@ impl ConnDriver {
             }
         };
         mux.set_stream_limits(p.local_max_streams, p.peer_caps.max_streams);
+        if p.target_sockets.max(p.peer_caps.target_sockets) > 1 {
+            mux.grow_windows_slowly();
+        }
         let (new_carrier_tx, new_carrier_rx) = mpsc::unbounded_channel();
         // A client that hops asks for one path more than it has sockets, so both ends know that
         // the 5-tuple of a path can change.

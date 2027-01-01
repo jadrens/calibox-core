@@ -47,7 +47,11 @@ impl Platform for Host {
     fn system_hosts(&self) -> Result<String> {
         Native.system_hosts()
     }
-    fn system_proxy(&self, _: &str, _: SocketAddr) -> Result<Box<dyn Send>> {
+    fn system_proxy(
+        &self,
+        _: &str,
+        _: SocketAddr,
+    ) -> Result<Box<dyn crate::platform::SystemProxy>> {
         bail!("VpnService manages routing")
     }
     fn owner(

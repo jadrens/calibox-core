@@ -1052,7 +1052,7 @@ fn read_os_memory_limit_bytes() -> u64 {
     read_rlimit_as_bytes().unwrap_or(0)
 }
 
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn parse_proc_cgroup_paths(proc_cgroup: &str) -> (Option<String>, Option<String>) {
     let mut v2 = None;
     let mut v1_memory = None;
@@ -1072,7 +1072,7 @@ fn parse_proc_cgroup_paths(proc_cgroup: &str) -> (Option<String>, Option<String>
     (v2, v1_memory)
 }
 
-#[cfg(any(test, target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_cgroup_hierarchy_limit(base: &std::path::Path, rel: &str, file_name: &str) -> Option<u64> {
     let mut cur = base.to_path_buf();
     for comp in std::path::Path::new(rel.trim_start_matches('/')).components() {

@@ -387,6 +387,7 @@ async fn run_server_demux(
             .is_ok();
         // While no more nonces can be recorded, a RETRY token has to do. It is good for a
         // connection, but not for early data.
+        #[allow(clippy::nonminimal_bool)]
         if !recorded && !(verified_retry_ts.is_some() && replay_guard.is_full_for(&ch.client_nonce))
         {
             if ch.retry_token.is_empty() {

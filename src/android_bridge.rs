@@ -897,10 +897,12 @@ fn sync_runtime_config_db(root_cfg: &Path, vpn_cfg: &Path, to_vpn: bool) -> Resu
         (vpn_cfg, root_cfg)
     };
     if !src.is_file() || !is_sqlite_file(src) {
-        if dst.is_file() && is_sqlite_file(dst) && to_vpn {
-            if let Ok(dst_file) = fs::OpenOptions::new().write(true).open(dst) {
-                let _ = apply_staged_permissions(&dst_file, dst, true);
-            }
+        if dst.is_file()
+            && is_sqlite_file(dst)
+            && to_vpn
+            && let Ok(dst_file) = fs::OpenOptions::new().write(true).open(dst)
+        {
+            let _ = apply_staged_permissions(&dst_file, dst, true);
         }
         return Ok(());
     }
@@ -1378,7 +1380,11 @@ mod owner {
             Native.system_hosts()
         }
 
-        fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>> {
+        fn system_proxy(
+            &self,
+            kind: &str,
+            address: SocketAddr,
+        ) -> Result<Box<dyn crate::platform::SystemProxy>> {
             Native.system_proxy(kind, address)
         }
 
@@ -2305,6 +2311,7 @@ route:
             mixed_tun.options.addresses,
             vec!["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
         );
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         assert!(mixed_tun.options.addresses().is_ok());
 
         let vpn_sys_yaml = prepare_profile(

@@ -371,9 +371,9 @@ impl CarrierOptions {
                 "ftcp-mode is only valid on adtp-ftcp or adtp-ftcp-tls transport".into(),
             ));
         }
-        if carrier != CarrierKind::Ftcp && self.tfo {
+        if !carrier.is_fake_tcp() && self.tfo {
             return Err(AdtpError::InvalidConfig(
-                "tfo is only valid on adtp-ftcp transport".into(),
+                "tfo is only valid on adtp-ftcp or adtp-ftcp-tls transport".into(),
             ));
         }
         for (name, set, mode) in [

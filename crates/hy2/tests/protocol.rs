@@ -321,6 +321,54 @@ async fn zero_rtt_rejected_replays_early_data_exactly_once() -> Result<()> {
     Ok(())
 }
 
+/// After a refusal, new streams get the numbers of the refused ones. Nobody may forget them when
+/// a refused stream notices late.
+#[tokio::test]
+async fn zero_rtt_rejected_streams_do_not_disturb_new_ones() -> Result<()> {
+    let (fixture, outbound, _old, server) = resumable(json!({})).await?;
+    echo(&outbound, b"first").await?;
+    sleep(Duration::from_millis(300)).await;
+    server.abort();
+    let _ = server.await;
+    while UdpSocket::bind(("127.0.0.1", fixture.port)).is_err() {
+        sleep(Duration::from_millis(50)).await;
+    }
+    let (seen, _server) = fixture.serve(fixture.inbound(json!({"ext": {"send-earlydata": true}}))?);
+    sleep(Duration::from_millis(4600)).await;
+
+    let mut early = Vec::new();
+    for i in 0..4 {
+        let mut stream = outbound.connect(flow("echo.invalid")).await?;
+        stream.write_all(&[i; 9]).await?;
+        early.push(stream);
+    }
+    sleep(ONE_WAY * 6).await;
+    assert_eq!(seen.connects.load(Ordering::SeqCst), 0);
+
+    let mut waiting = tokio::task::JoinSet::new();
+    let mut writers = Vec::new();
+    for _ in 0..6 {
+        let stream = outbound.connect(flow("echo.invalid")).await?;
+        let (mut reader, writer) = tokio::io::split(stream);
+        waiting.spawn(async move { reader.read_exact(&mut [0; 5]).await.map(|_| ()) });
+        writers.push(writer);
+    }
+    sleep(Duration::from_millis(50)).await;
+    for (i, mut stream) in early.into_iter().enumerate() {
+        let mut reply = [0; 9];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut reply)).await??;
+        assert_eq!(reply, [i as u8; 9]);
+    }
+    for writer in &mut writers {
+        writer.write_all(b"after").await?;
+    }
+    while let Some(read) = timeout(Duration::from_secs(5), waiting.join_next()).await? {
+        read??;
+    }
+    assert_eq!(seen.connects.load(Ordering::SeqCst), 10);
+    Ok(())
+}
+
 #[tokio::test]
 async fn zero_rtt_with_wrong_password_delivers_nothing() -> Result<()> {
     let (_fixture, outbound, seen, _server) = resumable(json!({"password": "wrong"})).await?;

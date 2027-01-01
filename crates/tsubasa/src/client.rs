@@ -27,7 +27,7 @@ use calibox_transport::{ConnectOptions, Flow, Handler, Stream, Upstream, udp};
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use rand::RngCore;
 use rand::rngs::OsRng;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
@@ -35,8 +35,8 @@ use tokio::time::timeout;
 
 use crate::autowire::{AUTO_EVERY, AutoAct, AutoIn, AutoWire};
 use crate::crypto::{
-    CAP_312, CAP_ALL_STRIPES, CAP_ANY_CUT, CAP_BRIEF, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM,
-    CAP_TWO_KEYS, MAX_PATHS, Psk, Session, client_hello, is_handshake_init,
+    CAP_312, CAP_ALL_STRIPES, CAP_ANY_CUT, CAP_BRIEF, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_RESUME,
+    CAP_STREAM, CAP_TWO_KEYS, MAX_PATHS, Psk, Session, client_hello, is_handshake_init,
 };
 use crate::faketcp::{self, ClientConn};
 use crate::hellos::Hellos;
@@ -55,6 +55,7 @@ use crate::pq::{PathJoin, PqInitiator};
 use crate::sites::Sites;
 use crate::sizing::{self, Calibrator, Window, WindowSpec};
 use crate::stream::{Config as StreamConfig, PeerReads, StreamConn, TsubasaStream};
+use crate::tickets::{self, TICKET_LEN, Ticket};
 use crate::{HelloMode, LookMode, Proxy, Transport};
 
 const UDP_SOCKET_BUFFER: usize = 7 * 1024 * 1024;
@@ -84,6 +85,8 @@ const SILENCE_TICK: Duration = Duration::from_millis(100);
 /// How long what was sent may go unanswered before the server is asked, how often it is,
 /// and how long it has to answer.
 const SILENCE_PATIENCE: Duration = Duration::from_secs(1);
+/// The least time that the server has to answer early data.
+const EARLY_PATIENCE: Duration = Duration::from_millis(100);
 const SILENCE_ASKS: usize = 2;
 const SILENCE_ASK_WAIT: Duration = Duration::from_millis(300);
 /// Rest after a failed attempt to go on by another session, doubled each time.
@@ -337,6 +340,15 @@ impl Drop for ActiveHop {
     }
 }
 
+fn connect_udp(upstream: &Upstream, remote: SocketAddr) -> Result<Arc<UdpSocket>> {
+    let socket = upstream.connect_tunnel_to(remote, UDP_SOCKET_BUFFER)?;
+    if remote.is_ipv4() {
+        mtu::set_dont_fragment(&socket, false);
+    }
+    let _ = BatchSocket::enable_gro(&socket);
+    Ok(Arc::new(socket))
+}
+
 struct ClientState {
     active: Arc<RwLock<Arc<ActiveHop>>>,
     stream_conn: Arc<StreamConn>,
@@ -372,6 +384,8 @@ pub struct Outbound {
     hellos: Arc<Hellos>,
     sites: Arc<Sites>,
     visited: Arc<RwLock<HashSet<String>>>,
+    /// For the next connection, with `ext.send-earlydata`.
+    ticket: Arc<SyncMutex<Option<Ticket>>>,
     state: AsyncMutex<Option<Arc<ClientState>>>,
     hop_lock: AsyncMutex<()>,
 }
@@ -411,6 +425,7 @@ impl Outbound {
             hellos: Arc::new(Hellos::new()),
             sites,
             visited: Arc::new(RwLock::new(HashSet::new())),
+            ticket: Arc::default(),
             state: AsyncMutex::new(None),
             hop_lock: AsyncMutex::new(()),
         })
@@ -458,6 +473,7 @@ impl Outbound {
             hellos: Arc::clone(&self.hellos),
             sites: Arc::clone(&self.sites),
             visited: Arc::clone(&self.visited),
+            ticket: Arc::clone(&self.ticket),
             state: AsyncMutex::new(None),
             hop_lock: AsyncMutex::new(()),
         }
@@ -470,6 +486,9 @@ impl Outbound {
         }
         if self.proxy.pq || self.proxy.look != LookMode::None {
             caps |= CAP_PQ;
+        }
+        if self.proxy.ext.send_earlydata {
+            caps |= CAP_RESUME;
         }
         caps
     }
@@ -578,16 +597,30 @@ impl Outbound {
         };
 
         let use_carry = carry_bridge.is_some();
-        let initial_hop = self
-            .dial_hop(
-                &candidates,
-                &port_selector,
-                token,
-                use_carry,
-                initial_sizing,
-                should_calibrate,
-            )
-            .await?;
+        let early = if use_carry {
+            None
+        } else {
+            self.early_hop(token, initial_sizing).await
+        };
+        let (initial_hop, early) = match early {
+            Some((hop, rtt)) => {
+                hop.calibrate.store(should_calibrate, Ordering::Release);
+                (hop, Some(rtt))
+            }
+            None => {
+                let hop = self
+                    .dial_hop(
+                        &candidates,
+                        &port_selector,
+                        token,
+                        use_carry,
+                        initial_sizing,
+                        should_calibrate,
+                    )
+                    .await?;
+                (hop, None)
+            }
+        };
 
         let target_ip = initial_hop.remote.ip();
         let overhead = initial_hop.link.stream_overhead();
@@ -660,6 +693,12 @@ impl Outbound {
         });
 
         let mut bg = Vec::new();
+
+        if self.proxy.ext.send_earlydata && !use_carry {
+            let weak_state = Arc::downgrade(&state);
+            let helper = self.helper_clone(Arc::clone(&state.path_memory));
+            bg.push(tokio::spawn(run_early_data(weak_state, helper, early)));
+        }
 
         {
             let mem = Arc::clone(&state.path_memory);
@@ -1153,18 +1192,13 @@ impl Outbound {
                 continue;
             };
 
-            let socket = match upstream.connect_tunnel_to(remote, UDP_SOCKET_BUFFER) {
+            let socket = match connect_udp(upstream, remote) {
                 Ok(s) => s,
                 Err(e) => {
-                    last_err = Some(e.into());
+                    last_err = Some(e);
                     continue;
                 }
             };
-            if remote.is_ipv4() {
-                mtu::set_dont_fragment(&socket, false);
-            }
-            let _ = BatchSocket::enable_gro(&socket);
-            let socket = Arc::new(socket);
             let path_sock = PathSocket::Udp(Arc::clone(&socket));
 
             let server_key = format_host_port(host, *port);
@@ -1205,71 +1239,26 @@ impl Outbound {
             port_selector.record_outcome(*port, 0.0, true);
             self.sites.heard(remote, true);
 
-            if remote.is_ipv6() {
-                mtu::set_dont_fragment(&socket, true);
-            }
-
-            let over_v6 = !use_carry && mtu::is_over_ipv6(remote);
-            let route_mtu = path_sock.route_mtu(remote.is_ipv6());
-            let udp_max_wire =
-                mtu::max_payload_for_mtu(sizing_params.max_wire, route_mtu, over_v6, false);
-            let tcp_max_wire =
-                mtu::max_payload_for_mtu(sizing_params.max_wire, route_mtu, over_v6, true);
-            let mut hop_sizing = sizing_params;
-            hop_sizing.max_wire = udp_max_wire;
-
-            let is_quic = matches!(&shaper, WireShaper::QuicShort(_));
-            let link = Arc::new(Link::new_with_shaper(
-                Arc::new(session),
-                shaper.clone(),
-                udp_max_wire,
-                hop_sizing,
-            ));
-            if is_quic {
-                link.set_pad_words(LOOK_SETTINGS_PAD);
-                link.never_longer(DEFAULT_DATAGRAM_SIZE);
-            }
-            link.steady().seed(hs_rtt);
-
-            if link.session().has_cap(CAP_PQ)
-                && !link.session().is_upgraded()
-                && let Err(e) = pq_upgrade_client(&path_sock, &link).await
+            match self
+                .hop_over_udp(
+                    path_sock,
+                    session,
+                    shaper,
+                    hs_rtt,
+                    token,
+                    remote,
+                    look_name,
+                    use_carry,
+                    sizing_params,
+                )
+                .await
             {
-                last_err = Some(e);
-                continue;
+                Ok(hop) => {
+                    hop.calibrate.store(should_calibrate, Ordering::Release);
+                    return Ok(hop);
+                }
+                Err(e) => last_err = Some(e),
             }
-
-            if udp_max_wire < self.base_mtu() || hop_sizing.win.is_active() {
-                link.declare_sizes(hop_sizing.win, udp_max_wire as u16);
-            }
-
-            let tcp_max_wire = udp_max_wire
-                .saturating_sub(mtu::WIRE_OVERHEAD_OVER_UDP)
-                .min(tcp_max_wire)
-                .max(256);
-
-            let max_udp_paths = if use_carry {
-                1
-            } else if self.proxy.transport == Transport::Auto {
-                MAX_PATHS - 1
-            } else {
-                MAX_PATHS
-            };
-            let num_paths = self.proxy.paths.unwrap_or(1).clamp(1, max_udp_paths);
-
-            let hop = Arc::new(ActiveHop::new(
-                Arc::clone(&link),
-                path_sock,
-                token,
-                remote,
-                look_name.clone(),
-                (udp_max_wire, tcp_max_wire),
-                false,
-            ));
-            hop.calibrate.store(should_calibrate, Ordering::Release);
-            hop.wanted_paths.store(num_paths, Ordering::Release);
-
-            return Ok(hop);
         }
 
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("tsubasa: all server candidates failed")))
@@ -1320,61 +1309,233 @@ impl Outbound {
             port_selector.record_outcome(*port, 0.0, true);
             self.sites.heard(remote, true);
 
-            let path_sock = PathSocket::FakeTcp { conn, joined };
-            let over_v6 = mtu::is_over_ipv6(remote);
-            let route_mtu = path_sock.route_mtu(remote.is_ipv6());
-            let udp_max_wire =
-                mtu::max_payload_for_mtu(sizing_params.max_wire, route_mtu, over_v6, false);
-            let tcp_max_wire =
-                mtu::max_payload_for_mtu(sizing_params.max_wire, route_mtu, over_v6, true);
-            let mut hop_sizing = sizing_params;
-            hop_sizing.max_wire = tcp_max_wire;
-
-            let link = Arc::new(Link::new_with_shaper(
-                Arc::new(session),
-                shaper.clone(),
-                tcp_max_wire,
-                hop_sizing,
-            ));
-            if self.proxy.look == LookMode::Quic {
-                link.never_longer(DEFAULT_DATAGRAM_SIZE); // for a path over UDP later
-            }
-            link.steady().seed(hs_rtt);
-
-            if link.session().has_cap(CAP_PQ)
-                && !link.session().is_upgraded()
-                && let Err(e) = pq_upgrade_client(&path_sock, &link).await
+            match self
+                .hop_over_faketcp(
+                    PathSocket::FakeTcp { conn, joined },
+                    session,
+                    shaper,
+                    hs_rtt,
+                    token,
+                    remote,
+                    look_name,
+                    sizing_params,
+                    auto_fallback,
+                )
+                .await
             {
-                last_err = Some(e);
-                continue;
+                Ok(hop) => {
+                    hop.calibrate.store(should_calibrate, Ordering::Release);
+                    return Ok(hop);
+                }
+                Err(e) => last_err = Some(e),
             }
-
-            link.declare_sizes(hop_sizing.win, tcp_max_wire as u16);
-            let udp_max_wire = (tcp_max_wire + mtu::WIRE_OVERHEAD_OVER_UDP).min(udp_max_wire);
-
-            let hop = Arc::new(ActiveHop::new(
-                Arc::clone(&link),
-                path_sock,
-                token,
-                remote,
-                look_name.clone(),
-                (udp_max_wire, tcp_max_wire),
-                auto_fallback,
-            ));
-            hop.calibrate.store(should_calibrate, Ordering::Release);
-
-            if auto_fallback {
-                link.set_apart(Some(0), true);
-                link.declare_carry(CARRY_ALONE | 1);
-            } else {
-                let num_paths = self.proxy.paths.unwrap_or(1).clamp(1, MAX_PATHS);
-                hop.wanted_paths.store(num_paths, Ordering::Release);
-            }
-
-            return Ok(hop);
         }
 
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("tsubasa: all FakeTCP candidates failed")))
+    }
+
+    /// A session over UDP that is ready for streams.
+    #[allow(clippy::too_many_arguments)]
+    async fn hop_over_udp(
+        &self,
+        path_sock: PathSocket,
+        session: Session,
+        shaper: WireShaper,
+        hs_rtt: Duration,
+        token: u32,
+        remote: SocketAddr,
+        look_name: String,
+        use_carry: bool,
+        sizing_params: sizing::Params,
+    ) -> Result<Arc<ActiveHop>> {
+        if remote.is_ipv6()
+            && let PathSocket::Udp(socket) = &path_sock
+        {
+            mtu::set_dont_fragment(socket, true);
+        }
+
+        let over_v6 = !use_carry && mtu::is_over_ipv6(remote);
+        let route_mtu = path_sock.route_mtu(remote.is_ipv6());
+        let udp_max_wire =
+            mtu::max_payload_for_mtu(sizing_params.max_wire, route_mtu, over_v6, false);
+        let tcp_max_wire =
+            mtu::max_payload_for_mtu(sizing_params.max_wire, route_mtu, over_v6, true);
+        let mut hop_sizing = sizing_params;
+        hop_sizing.max_wire = udp_max_wire;
+
+        let is_quic = matches!(&shaper, WireShaper::QuicShort(_));
+        let link = Arc::new(Link::new_with_shaper(
+            Arc::new(session),
+            shaper.clone(),
+            udp_max_wire,
+            hop_sizing,
+        ));
+        if is_quic {
+            link.set_pad_words(LOOK_SETTINGS_PAD);
+            link.never_longer(DEFAULT_DATAGRAM_SIZE);
+        }
+        link.steady().seed(hs_rtt);
+
+        if link.session().has_cap(CAP_PQ) && !link.session().is_upgraded() {
+            pq_upgrade_client(&path_sock, &link).await?;
+        }
+
+        if udp_max_wire < self.base_mtu() || hop_sizing.win.is_active() {
+            link.declare_sizes(hop_sizing.win, udp_max_wire as u16);
+        }
+
+        let tcp_max_wire = udp_max_wire
+            .saturating_sub(mtu::WIRE_OVERHEAD_OVER_UDP)
+            .min(tcp_max_wire)
+            .max(256);
+
+        let max_udp_paths = if use_carry {
+            1
+        } else if self.proxy.transport == Transport::Auto {
+            MAX_PATHS - 1
+        } else {
+            MAX_PATHS
+        };
+        let num_paths = self.proxy.paths.unwrap_or(1).clamp(1, max_udp_paths);
+
+        let hop = Arc::new(ActiveHop::new(
+            Arc::clone(&link),
+            path_sock,
+            token,
+            remote,
+            look_name,
+            (udp_max_wire, tcp_max_wire),
+            false,
+        ));
+        hop.wanted_paths.store(num_paths, Ordering::Release);
+
+        Ok(hop)
+    }
+
+    /// A session over FakeTCP that is ready for streams.
+    #[allow(clippy::too_many_arguments)]
+    async fn hop_over_faketcp(
+        &self,
+        path_sock: PathSocket,
+        session: Session,
+        shaper: WireShaper,
+        hs_rtt: Duration,
+        token: u32,
+        remote: SocketAddr,
+        look_name: String,
+        sizing_params: sizing::Params,
+        auto_fallback: bool,
+    ) -> Result<Arc<ActiveHop>> {
+        let over_v6 = mtu::is_over_ipv6(remote);
+        let route_mtu = path_sock.route_mtu(remote.is_ipv6());
+        let udp_max_wire =
+            mtu::max_payload_for_mtu(sizing_params.max_wire, route_mtu, over_v6, false);
+        let tcp_max_wire =
+            mtu::max_payload_for_mtu(sizing_params.max_wire, route_mtu, over_v6, true);
+        let mut hop_sizing = sizing_params;
+        hop_sizing.max_wire = tcp_max_wire;
+
+        let link = Arc::new(Link::new_with_shaper(
+            Arc::new(session),
+            shaper.clone(),
+            tcp_max_wire,
+            hop_sizing,
+        ));
+        if self.proxy.look == LookMode::Quic {
+            link.never_longer(DEFAULT_DATAGRAM_SIZE); // for a path over UDP later
+        }
+        link.steady().seed(hs_rtt);
+
+        if link.session().has_cap(CAP_PQ) && !link.session().is_upgraded() {
+            pq_upgrade_client(&path_sock, &link).await?;
+        }
+
+        link.declare_sizes(hop_sizing.win, tcp_max_wire as u16);
+        let udp_max_wire = (tcp_max_wire + mtu::WIRE_OVERHEAD_OVER_UDP).min(udp_max_wire);
+
+        let hop = Arc::new(ActiveHop::new(
+            Arc::clone(&link),
+            path_sock,
+            token,
+            remote,
+            look_name,
+            (udp_max_wire, tcp_max_wire),
+            auto_fallback,
+        ));
+
+        if auto_fallback {
+            link.set_apart(Some(0), true);
+            link.declare_carry(CARRY_ALONE | 1);
+        } else {
+            let num_paths = self.proxy.paths.unwrap_or(1).clamp(1, MAX_PATHS);
+            hop.wanted_paths.store(num_paths, Ordering::Release);
+        }
+
+        Ok(hop)
+    }
+
+    /// Begins a session by a ticket of an earlier one, if there is one: what is sent over it from
+    /// now on needs no handshake.
+    async fn early_hop(
+        &self,
+        token: u32,
+        sizing_params: sizing::Params,
+    ) -> Option<(Arc<ActiveHop>, Duration)> {
+        let ticket = self.ticket.lock().take()?;
+        if !ticket.is_good() {
+            return None;
+        }
+        let (remote, rtt, look_name) = (ticket.remote, ticket.rtt, ticket.look_name.clone());
+        let hop = if ticket.under_tcp {
+            let isn = faketcp::syn_isn(&self.psk, unix_now_secs());
+            let bind = &self.upstream.bind;
+            let conn = ClientConn::connect(remote, bind, isn, SYN_CONNECT_TIMEOUT).await;
+            let session = ticket.into_session();
+            let (shaper, joined) = match &self.tcp_obfs {
+                Some(obfs) => (
+                    WireShaper::Obfs(Arc::clone(obfs)),
+                    obfs.mode() == ObfsMode::Tls && session.peer_announced(CAP_312),
+                ),
+                None => (WireShaper::None, false),
+            };
+            let conn = Arc::new(conn.ok()?);
+            let sock = PathSocket::FakeTcp { conn, joined };
+            self.hop_over_faketcp(
+                sock,
+                session,
+                shaper,
+                rtt,
+                token,
+                remote,
+                look_name,
+                sizing_params,
+                false,
+            )
+            .await
+        } else {
+            let shaper = match (&self.udp_obfs, self.proxy.look) {
+                (_, LookMode::Quic) => {
+                    WireShaper::QuicShort(Arc::new(ShortHeader::new(&self.psk, true)))
+                }
+                (Some(obfs), _) => WireShaper::Obfs(Arc::clone(obfs)),
+                (None, _) => WireShaper::None,
+            };
+            let sock = PathSocket::Udp(connect_udp(&self.upstream, remote).ok()?);
+            let session = ticket.into_session();
+            self.hop_over_udp(
+                sock,
+                session,
+                shaper,
+                rtt,
+                token,
+                remote,
+                look_name,
+                false,
+                sizing_params,
+            )
+            .await
+        };
+        Some((hop.ok()?, rtt))
     }
 
     async fn connect_and_handshake_faketcp(
@@ -1682,6 +1843,7 @@ impl Outbound {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_client_outcome(
     outcome: crate::link::OpenOutcome<'_>,
     recv_link: &Arc<Link>,
@@ -1906,6 +2068,109 @@ fn spawn_path_recv_task(
     {
         old.abort();
     }
+}
+
+/// Sees to it that a connection that began with a ticket goes on if the server does not know the
+/// ticket any more, and gets one for the next connection.
+async fn run_early_data(
+    weak_state: std::sync::Weak<ClientState>,
+    helper: Outbound,
+    early: Option<Duration>,
+) {
+    if let Some(rtt) = early
+        && let Err(error) = confirm_early(&weak_state, &helper, rtt).await
+    {
+        tracing::debug!(%error, "tsubasa: no session after early data");
+        if let Some(state) = weak_state.upgrade() {
+            state.stream_conn.close();
+        }
+        return;
+    }
+    loop {
+        let Some(asked) = weak_state.upgrade().map(|state| {
+            let hop = Arc::clone(&state.active.read());
+            (hop, Arc::clone(&state.stream_conn))
+        }) else {
+            return;
+        };
+        let (hop, conn) = asked;
+        match ask_for_ticket(&helper, &hop, &conn).await {
+            Ok(ticket) => *helper.ticket.lock() = ticket,
+            Err(error) => tracing::debug!(%error, "tsubasa: no ticket for early data"),
+        }
+        drop((hop, conn));
+        tokio::time::sleep(tickets::RENEW).await;
+    }
+}
+
+/// Waits until the server answers. It does not if it does not know the ticket, as after a restart.
+/// Then the streams go on by a session with a handshake, and it gets what it missed.
+async fn confirm_early(
+    weak_state: &std::sync::Weak<ClientState>,
+    helper: &Outbound,
+    rtt: Duration,
+) -> Result<()> {
+    let began = Instant::now();
+    let patience = (rtt * 2).clamp(EARLY_PATIENCE, SILENCE_PATIENCE);
+    let mut asked = 0;
+    loop {
+        let Some(state) = weak_state.upgrade() else {
+            return Ok(());
+        };
+        let hop = Arc::clone(&state.active.read());
+        if hop.link.path_rx_packets(0) > 0 {
+            return Ok(());
+        }
+        let waited = began.elapsed();
+        if waited >= patience {
+            helper.perform_hop(&state).await?;
+            state.stream_conn.astray();
+            return Ok(());
+        }
+        // Twice, as the first may get lost.
+        if waited >= patience / 2 * asked && asked < 2 {
+            asked += 1;
+            if let Ok(ask) = hop.link.seal_keepalive_on(0, true, Instant::now()) {
+                hop.try_send_on(0, &ask);
+            }
+        }
+        drop((state, hop));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn ask_for_ticket(
+    helper: &Outbound,
+    hop: &ActiveHop,
+    conn: &Arc<StreamConn>,
+) -> Result<Option<Ticket>> {
+    let under_tcp = match hop.socket_for_path(0) {
+        Some(PathSocket::Udp(_)) => false,
+        // A connection that looks like TLS has to begin with a hello, and with `auto` the next one
+        // is to try UDP first.
+        Some(PathSocket::FakeTcp { .. })
+            if helper.proxy.look == LookMode::None
+                && helper.proxy.transport == Transport::Faketcp =>
+        {
+            true
+        }
+        _ => return Ok(None),
+    };
+    let session = hop.link.session();
+    if !session.has_cap(CAP_RESUME) {
+        return Ok(None);
+    }
+    let mut stream = conn.open(tickets::ADDRESS.to_owned()).await?;
+    let mut raw = [0u8; TICKET_LEN];
+    stream.read_exact(&mut raw).await?;
+    Ok(Ticket::new(
+        &raw,
+        session,
+        hop.remote,
+        under_tcp,
+        hop.look_name.clone(),
+        conn.stats().srtt,
+    ))
 }
 
 /// Goes on by another session where nothing that is sent over UDP is answered any more:

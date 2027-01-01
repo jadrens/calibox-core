@@ -38,6 +38,8 @@ inbounds:
     # auth-timeout: 3s                          # Time limit for authentication. Default: 3s
     # congestion-control: cubic                 # cubic | bbr | new_reno. Default: cubic
     # zero-rtt-handshake: false                 # Use 0-RTT. Default: false
+    # ext:                                      # Settings beyond the base TUIC protocol. Default: none
+    #   send-earlydata: false                   # Accept data in the first packet. Default: false
     # heartbeat: 10s                            # Keep-alive interval. Default: 10s
     # idle-timeout: 30s                         # Closes an idle connection. Default: 30s
     # keep-alive-period: 0s                     # QUIC transport keep-alive interval (0 disables). Default: disabled
@@ -96,7 +98,11 @@ The QUIC congestion control: `cubic`, `bbr` or `new_reno`. Default value is `cub
 
 **`zero-rtt-handshake`**: `boolean`
 
-Whether to use the 0-RTT handshake. Default value is `false`. It saves one round trip, but the first data can be replayed.
+Whether clients may use QUIC 0-RTT. Default: `false`. Data in the first packet can be replayed. To prevent that, use [`ext.send-earlydata`](#ext) instead.
+
+**`ext`**: [`object`](#ext)
+
+Settings beyond the base TUIC protocol. Optional.
 
 **`heartbeat`**: `integer` | `string`
 
@@ -158,3 +164,16 @@ The TLS ALPN list. Optional. If not specified, no ALPN is negotiated.
 **`client-ca-file` / `client-ca`**: `string` / `list of strings`
 
 The CA used to verify client certificates. Setting it enables mTLS. Optional. Only one of the two fields can be set.
+
+## `ext`
+
+```yaml
+ext:
+  send-earlydata: false                   # Accept data in the first packet. Default: false
+```
+
+Settings beyond the base TUIC protocol. Only Calibox supports them.
+
+**`send-earlydata`**: `boolean`
+
+Whether to accept data that clients send in the first packet. Default: `false`. When enabled, the server gives authenticated clients one-time tickets, which authenticate their next connection immediately. Each ticket and TLS session works only once, so a recorded first packet cannot be replayed. Tickets are kept in memory. After a server restart they are no longer valid, and clients fall back to a normal handshake. Other TUIC clients are not affected.

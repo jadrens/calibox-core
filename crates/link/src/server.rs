@@ -18,6 +18,7 @@ pub struct Server {
     adtp: Option<ServerConfig>,
 }
 
+#[allow(clippy::large_enum_variant)]
 pub enum Listener {
     Tcp(TcpListener),
     Adtp(calibox_adtp::Listener),

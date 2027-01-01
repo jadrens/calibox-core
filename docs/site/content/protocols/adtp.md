@@ -108,7 +108,7 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 | `adtp-udp-quic`（首包数据默认关闭，且第一条连接不发送） | 2 RTT | 1 RTT |
 | `adtp-ftcp`、`adtp-ftcp-tls`（含 Fake-TCP 握手，`adtp-ftcp-tls` 首包数据默认关闭） | 3 RTT | 2 RTT |
 
-`adtp-ftcp` 可以用 [TCP Fast Open](#tcp-fast-open) 再省一个 RTT．
+`adtp-ftcp` 和 `adtp-ftcp-tls` 可以用 [TCP Fast Open](#tcp-fast-open) 再省一个 RTT．
 
 首包数据可能被录下并重放，因此只有以下内容可以提前发出，总共不超过 10 个包：
 
@@ -123,7 +123,9 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 
 ### TCP Fast Open
 
-`adtp-ftcp` 需要先完成 Fake-TCP 握手．两端都设置 `tfo: true` 时，`CLIENT_HELLO` 和首包数据直接放进 `SYN`．该选项默认关闭，由 Calibox 自行实现，与内核的 `tcp_fastopen` 无关．
+`adtp-ftcp` 和 `adtp-ftcp-tls` 需要先完成 Fake-TCP 握手．两端都设置 `tfo: true` 时，`CLIENT_HELLO` 和首包数据直接放进 `SYN`．该选项默认关闭．`adtp-ftcp` 由 Calibox 自行实现，与内核的 `tcp_fastopen` 无关；`adtp-ftcp-tls` 的服务端使用内核的实现，见[下文](#adtp-ftcp-tls-de-tfo)．
+
+以下为 `adtp-ftcp` 的 RTT 数：
 
 | 首次访问，到收到目标的第一个回复 | 默认 | `tfo` |
 | --- | :---: | :---: |
@@ -141,6 +143,24 @@ ADTP（Adaptive Datagram Transport Protocol，`calibox-adtp`）是一种低延�
 - `SYN` 最多等待 10 毫秒，以便带上应用的首包数据．
 
 带数据的 `SYN` 在互联网上较少见，部分防火墙会丢弃或记录它．
+
+#### `adtp-ftcp-tls` 的 `tfo`
+
+服务端由内核发放 cookie 并接收带数据的 `SYN`，因此必须允许它，否则启动时打印警告，连接照常建立但不节省 RTT：
+
+```bash
+sysctl -w net.ipv4.tcp_fastopen=3
+```
+
+该设置对 IPv6 同样有效，只有服务端需要．
+
+| 首次访问，到收到目标的第一个回复 | 默认 | `tfo` |
+| --- | :---: | :---: |
+| 无首包数据 | 3 RTT | 2 RTT |
+| [`send-earlydata: true`](#shou-bao-shu-ju-0-rtt)，首包数据约 600 字节以内 | 2 RTT | 1 RTT |
+| `send-earlydata: true`，首包数据更大 | 2 RTT | 2 RTT |
+
+`ClientHello` 必须给数据留出空间，因此放进 `SYN` 时**只用 X25519，没有后量子密钥交换**．会话密钥仍混入 PSK，不知道 PSK 的人即使以后能破解 X25519 也无法解密．这样的 `ClientHello` 约 730 字节，与当前版本的 Chrome 不同，Chrome 也不会在 `SYN` 中携带数据．看重伪装时请保持 `tfo` 关闭．没有 cookie 的连接不受影响，仍使用完整的 `ClientHello`．
 
 ## 核心机制
 
@@ -163,9 +183,17 @@ FEC 模式（`cid & 1 == 0`）为默认模式．流数据按条带编码，丢�
 
 发送端测量实际送达的带宽，按带宽发送，并把在途数据限制在约两个往返时间以内．随机丢包不会降低速率．
 
-1. 起速：每个往返时间速率约增至 2.8 倍，直到带宽不再增长或出现排队．
+1. 起速：每个往返时间速率约增至 2.8 倍，直到带宽不再增长或出现排队．往返时间超过 100 ms 时，发现排队先放慢到约 1.4 倍，排队一直不消退才结束起速，因为接收端短暂变慢看起来也像排队．出现排队后丢包明显变多则立即结束．
 2. 稳定：按测得的带宽发送，每 2.5 秒短暂提高 25% 试探，只要多发的都能送达就继续提高，否则降低以排空队列．如果启动是因排队而结束，过 3 个往返时间就先试探一次：接收端短暂变慢看起来也像排队．
 3. 如果提高速率后丢包变多，多出的部分视为拥塞，不用更多的包去补偿．最近 8 个往返时间样本都显示排队时降速．往返时间忽长忽短是抖动，不算排队．迟到的包也不算丢失．
+
+### 接收窗口
+
+窗口限制对端可以发送而尚未被读取的数据量．`perf.conn-window` 和 `perf.stream-window` 是起始值，读得快时会增大，单流最多到 32 MiB，整条连接最多到 64 MiB．起始值较小的档位上限也较小．
+
+1. 连接可以增到 64 MiB 时，打开流的一端立即给它最多 16 MiB 窗口，并把连接窗口增到至少 32 MiB，长距离线路上的下载不必先等窗口增大．另一端在读到一部分数据后才给出同样的窗口，因为大多数请求很小．`sockets` 大于 1 时窗口从起始值逐步增大，因为发送方要先弄清每条路径的速率．
+2. 未读的数据计入连接窗口．每个流最多得到其他流留下部分的一定份额，因此暂停读取的流（例如暂停的视频）不会占满窗口而让其他流停住．
+3. 超过 2 秒没有新读取的流只按已到达而未读的数据计算，空闲的流不占份额．
 
 ### 数据报的编码与 SIMD
 
@@ -254,14 +282,14 @@ FEC 模式（`cid & 1 == 0`）为默认模式．流数据按条带编码，丢�
 
 ### `adtp-ftcp-tls` 的伪装
 
-`adtp-ftcp-tls` 让 Fake-TCP 连接在首包审查和主动探测看来是正常的 Chrome TLS 1.3 连接．服务端只支持 Linux 的 `ftcp-mode: raw`（`auto` 会自动选 `raw`，显式配置其他模式会报错）；客户端支持 Linux 的 `raw`、`driver`、`tun` 和 Windows 的 `driver`．`cipher` 不能为 `none`，客户端必填 [`sni`](#ke-hu-duan-pei-zhi) 和 `psk`，服务端必填 `psks` 且 [`target` 与 `http-target`](#fu-wu-duan-pei-zhi) 必须二选一，不支持 `tfo` 和 `allow-udp-fallback`．
+`adtp-ftcp-tls` 让 Fake-TCP 连接在首包审查和主动探测看来是正常的 Chrome TLS 1.3 连接．服务端只支持 Linux 的 `ftcp-mode: raw`（`auto` 会自动选 `raw`，显式配置其他模式会报错）；客户端支持 Linux 的 `raw`、`driver`、`tun` 和 Windows 的 `driver`．`cipher` 不能为 `none`，客户端必填 [`sni`](#ke-hu-duan-pei-zhi) 和 `psk`，服务端必填 `psks` 且 [`target` 与 `http-target`](#fu-wu-duan-pei-zhi) 必须二选一，不支持 `allow-udp-fallback`．
 
 #### 握手、探测与内核接管
 
 1. **Chrome TLS 1.3 握手**：三次握手完成后，客户端用与 DirTLS 同一份 Chrome 指纹代码构造一条 TLS 1.3 `ClientHello` 记录．ADTP 的 `CLIENT_HELLO` 经 PSK 派生的密钥和 ChaCha20-Poly1305 加密后放入 GREASE ECH（`0xfe0d`）扩展负载，总长度和 ECH 负载长度（`144 / 176 / 208 / 240` 字节）都取自真实 Chrome 会出现的值；完整的 `ClientHello` 头与公钥扩展作为 AEAD 关联数据绑定．同时 `key_share` 中的 `X25519MLKEM768`（`0x11ec`）执行真正的混合后量子密钥交换，生成的 64 字节共享密钥与内层 ADTP 密钥一起混入会话密钥派生．握手段在客户端按对端通告的 MSS 固定切分，一旦丢段或乱序，重传严格复用原 TCP 序号与原字节．
 2. **零字节损失的陌生连接转发**：服务端的内核 TCP 监听器完成三次握手后，先以 `MSG_PEEK` 检查首条记录而不消费接收缓冲区字节．凡非 TLS、迟迟收不齐握手、AEAD 标签不匹配、时钟偏差超出 `replay-window-ms` 或命中防重放缓存的连接，都从第 0 字节起交由服务端配置的 `target`（原样转发到该 TLS 1.3 网站）或 `http-target`（用自己的证书完成 TLS 握手并反向代理到普通 HTTP 网站；非 TLS 输入按明文 HTTP 处理），绝不由客户端的 `sni` 决定目标地址，且拒绝指向监听端口自身的循环．并发转发上限为 512 条，空闲超时 60 秒，最长存活 300 秒；满额时新陌生连接立即关闭，不会挂起或做昂贵密码学运算．
 3. **目标站记录长度探测与缓存**：服务端定期按客户端的 `sni` 向 `target` 或 `http-target` 发起一次真实的 Chrome TLS 1.3 握手，实测 `ServerHello` 之后、等待客户端 `Finished` 之前服务端发出的 `0x17` 握手记录个数与各条长度，并缓存 15 分钟（探测失败时退避 30 秒）．在首次探测尚未完成或探测失败时，服务端不阻塞握手，回退为发送单条 `2048` 字节的 `0x17` 加密握手记录．
-4. **内核到用户态 `raw` 接管**：认证通过后，服务端消费 `ClientHello`，按实测记录长度写回 `ServerHello`、`ChangeCipherSpec` 和包含 ADTP `SERVER_HELLO` 的 `0x17` 加密握手记录序列．待内核发送队列全部被对端确认（`TIOCOUTQ == 0`）后，服务端先挂载 `SO_ATTACH_FILTER` 冻结内核入站处理，排空在此期间已到达内核缓冲区的后续记录（如 0-RTT 数据），再开启 `TCP_REPAIR` 读取精确的 `snd_nxt`/`rcv_nxt` 转入用户态收发，并在连接存续期间保留该修复态文件描述符，使内核不再发出 `RST` 或重传．客户端收到服务端航次后回送 `ChangeCipherSpec` 与 `Finished` 记录．
+4. **内核到用户态 `raw` 接管**：认证通过后，服务端消费 `ClientHello`，按实测记录长度写回 `ServerHello`、`ChangeCipherSpec` 和包含 ADTP `SERVER_HELLO` 的 `0x17` 加密握手记录序列．此时已到达的首包数据立即交给 ADTP，最先的约 10 KB 应答也经内核发出，不等接管．待内核发送队列全部被对端确认（`TIOCOUTQ == 0`）后，服务端先挂载 `SO_ATTACH_FILTER` 冻结内核入站处理，排空在此期间已到达内核缓冲区的后续记录，再开启 `TCP_REPAIR` 读取精确的 `snd_nxt`/`rcv_nxt` 转入用户态收发，并在连接存续期间保留该修复态文件描述符，使内核不再发出 `RST` 或重传．客户端收到服务端航次后回送 `ChangeCipherSpec` 与 `Finished` 记录．
 
 #### 数据面、关闭与无权限回落
 

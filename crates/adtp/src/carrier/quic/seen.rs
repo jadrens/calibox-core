@@ -109,6 +109,7 @@ impl Seen {
         cid: Cid,
         src: SocketAddr,
     ) -> Option<&mut Received> {
+        #[allow(clippy::map_entry)]
         if !self.openings.contains_key(&cid) {
             let received = Received::default();
             self.openings.insert(cid, Opening { src, received });

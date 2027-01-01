@@ -27,7 +27,8 @@ outbounds:
     server: edge.example.org                    # Domain or IP. Required
     port: 443                                   # 1-65535. Required
     # servers: ['edge2.example.org:443']        # Fallback server addresses (host:port)
-    password: '<password>'                      # Shared password. Required
+    password: '<password>'                      # Shared password. Required without user
+    # user: alice                               # Instead of password, refers to the top-level users
     # transport: udp                            # udp | faketcp | auto (faketcp is Linux and Windows x86_64 only). Default: udp
     # allow-udp: true                           # Relay inner UDP. Default: true
     # pq: true                                  # ML-KEM-768 post-quantum upgrade. Default: true
@@ -58,6 +59,8 @@ outbounds:
     # interface-name: eth0                      # Bind outbound physical NIC to bypass local TUN
     # bind-address: '192.0.2.10'                # Bind outbound source IP
     # routing-mark: 255                         # Outbound SO_MARK routing mark
+    # ext:                                      # Settings beyond the Tsubasa protocol. Default: none
+    #   send-earlydata: false                   # Send data in the first packet when reconnecting. Default: false
 ```
 
 A Tsubasa v2 outbound (experimental; only in packages with `-noncommercial` in the name and builds compiled with `--features tsubasa`, not for commercial use). Uses rateless GF(256) stripe streams without single-packet retransmission. Does not support `dialer-proxy`.
@@ -76,7 +79,11 @@ Primary server host or IP, port (`1–65535`), and optional fallback `host:port`
 
 **`password`**: `string`
 
-Shared password (session keys derived via Argon2id). Required and must not be empty.
+Shared password (session keys derived via Argon2id). Required unless `user` is set, and must not be empty.
+
+**`user`**: `string` | `object`
+
+Refers to a user of the top-level [`users`](/docs/config/users/) and uses their `password`. Optional. Cannot be combined with `password`.
 
 **`transport`**: `string`
 
@@ -133,3 +140,26 @@ Idle timeout in seconds (default `120`), keepalive interval in seconds (`0` disa
 **`via` / `via-password`**: `string`
 
 Upstream Tsubasa carry-relay `host:port` and password, matching a relay server's `carry-listen` and `carry-password`.
+
+**`ext`**: [`object`](#ext)
+
+Settings beyond the Tsubasa protocol. Optional.
+
+## `ext`
+
+```yaml
+ext:
+  send-earlydata: false                   # Send data in the first packet when reconnecting. Default: false
+```
+
+Settings beyond the Tsubasa protocol, which the official Tsubasa does not support. Both ends must enable them. If only one does, the connection works as normal Tsubasa.
+
+**`send-earlydata`**: `boolean`
+
+Whether to skip the handshake when reconnecting and send data in the first packet. Default: `false`. The first connection still uses a normal handshake. On later ones, the first reply arrives after about one round trip with `transport: udp`. `faketcp` still needs its TCP handshake first.
+
+If the server does not know the ticket, for example after a restart, the client falls back to a normal handshake and sends the data again. Nothing is lost or duplicated, but this one connection is slower.
+
+A normal handshake is still used through a `via` relay, and for `look: quic` or `look: tls` over FakeTCP, because a TLS connection has to begin with a `ClientHello`.
+
+With `look: quic`, such a connection has no QUIC handshake. It looks like an existing QUIC connection that moved to another port.

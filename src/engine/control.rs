@@ -262,13 +262,12 @@ impl Control for Engine {
 
         if let Some(s) = &store_opt
             && let Ok(db_state) = s.load()
+            && self.persist_runtime_enabled.load(Ordering::Acquire)
         {
-            if self.persist_runtime_enabled.load(Ordering::Acquire) {
-                remaining_session = crate::state::SavedRuntimeConfig {
-                    persist_enabled: None,
-                    ..db_state
-                };
-            }
+            remaining_session = crate::state::SavedRuntimeConfig {
+                persist_enabled: None,
+                ..db_state
+            };
         }
 
         let base_cfg = runtime

@@ -10,5 +10,6 @@ config:
   #   host: www.example.org             # 改写请求的 Host．默认：访问者的 Host
   #   alpn: [h2, http/1.1]              # 只能是 h2 和 http/1.1．默认：[h2, http/1.1]
   ftcp-mode: auto                       # 服务端仅支持 Linux 的 raw（auto 会自动选 raw）．默认：auto
+  tfo: false                            # TCP Fast Open（true / false / auto），两端都要开启．默认：false
   <!-- quote: adtp/yaml-common -->
   <!-- quote: adtp/yaml-server -->

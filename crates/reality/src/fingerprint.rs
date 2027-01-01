@@ -127,7 +127,7 @@ fn trust_anchors(ids: &[&[u8]]) -> Vec<u8> {
 /// Builds a Chrome 155 ClientHello handshake message (`[0x01, u24_len, ...]`,
 /// without the 5-byte TLS record header) offering `X25519MLKEM768` (`mlkem || x25519`)
 /// and `X25519`, with a zero-initialized GREASE ECH (`0xfe0d`) payload slot of
-/// `ech_payload_len` bytes (`144 | 176 | 208 | 240`).
+/// `ech_payload_len` bytes (`144 | 176 | 208 | 240`). Without `mlkem`, only `X25519` is offered.
 ///
 /// Returns `(hello, slot_range)` so the caller can use the zeroed ClientHello as
 /// AEAD AAD and then write the encrypted ECH payload into `hello[slot_range]`.
@@ -136,7 +136,7 @@ pub fn chrome_client_hello_ech_slot(
     session_id: &[u8; 32],
     x25519: &[u8; 32],
     name: &str,
-    mlkem: &[u8],
+    mlkem: Option<&[u8]>,
     ech_payload_len: usize,
 ) -> io::Result<(Vec<u8>, std::ops::Range<usize>)> {
     if name.is_empty() {
@@ -145,7 +145,7 @@ pub fn chrome_client_hello_ech_slot(
             "Chrome ClientHello requires a non-empty server name",
         ));
     }
-    if mlkem.len() != crate::reality_util::MLKEM768_ENCAPSULATION_KEY_LEN {
+    if mlkem.is_some_and(|k| k.len() != crate::reality_util::MLKEM768_ENCAPSULATION_KEY_LEN) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid ML-KEM-768 encapsulation key length",
@@ -163,7 +163,7 @@ pub fn chrome_client_hello_ech_slot(
         session_id,
         x25519,
         name,
-        Some(mlkem),
+        mlkem,
         Some(ech_payload_len),
         true,
     )

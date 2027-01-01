@@ -246,7 +246,7 @@ impl MuxSession {
 
     pub fn open_stream(self: &Arc<Self>, addr: &[u8]) -> Result<MuxStream> {
         ensure!(
-            1 + addr.len() <= MAX_PAYLOAD,
+            addr.len() < MAX_PAYLOAD,
             "sudoku mux: open address too long"
         );
         let (id, entry) = self.open_raw(KIND_STREAM, addr, false)?;
@@ -272,6 +272,7 @@ impl MuxSession {
         Ok((id, entry))
     }
 
+    #[allow(clippy::type_complexity)]
     fn open_raw_with_dgram(
         self: &Arc<Self>,
         kind: u8,
@@ -281,6 +282,7 @@ impl MuxSession {
         Ok((id, entry, rx.expect("dgram receiver")))
     }
 
+    #[allow(clippy::type_complexity)]
     fn open_inner(
         self: &Arc<Self>,
         kind: u8,

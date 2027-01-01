@@ -17,6 +17,13 @@
 //!
 //! Whatever calibox-core cannot express is left out and reported in
 //! [`Conversion::warnings`]. Warnings name nodes and options but never contain credentials.
+#![allow(
+    clippy::collapsible_if,
+    clippy::collapsible_match,
+    clippy::if_same_then_else,
+    clippy::int_plus_one,
+    clippy::question_mark
+)]
 
 mod builder;
 mod clash;

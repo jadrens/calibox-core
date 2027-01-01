@@ -100,11 +100,19 @@ sc.exe start calibox-core
 sc.exe control calibox-core paramchange   # Hot-reload config (equivalent to SIGHUP)
 ```
 
+## macOS Privileges & Boundaries
+
+| Feature | macOS Behavior |
+| --- | --- |
+| Normal inbounds (ports `>= 1024`), `interface-name` (`IP_BOUND_IF`/`IPV6_BOUND_IF`), `proxy.system-proxy` (`networksetup`), `PF_ROUTE` network change & sleep-wake watch, `PROCESS-NAME`/`PROCESS-PATH`/`UID`/`GID` (own processes via `libproc`), pings through a `direct` outbound, HY2 and ADTP userspace UDP BBR/Brutal | Unprivileged |
+| Privileged ports (`< 1024`), `proxy.tun` (`utun`, `stack: smoltcp`, `NET_RT_DUMP2`/`route`, `auto-route-lan`, `networksetup` DNS takeover), processes of other users | `root` (`sudo`) |
+| `lfp` inbound, `adtp-ftcp`/`adtp-ftcp-tls`, `tsubasa` `faketcp`, `tcp-congestion`, `tproxy`, `linux.auto-redirect`, `routing-mark`/`FWMARK` | Unsupported on macOS (`tsubasa` `auto` pins to UDP; others controlled via `config.on-unprivileged`) |
+
 ## Build
 
 The release profile sets `lto = "thin"`, `codegen-units = 1` and `strip = "symbols"`. For local tests, `--profile release-fast` builds faster, without LTO.
 
-Every release is built with `tools/release/build.sh <target>`, where the target is `linux`, `windows` or `android` with `-x86_64` or `-arm64`. A tag that matches `VERSION`, such as `alpha-v0.1.5`, builds, tests and publishes all of them. Every target comes in two editions: packages without a suffix do not contain `tsubasa` and may be used commercially, those with `-noncommercial` contain it and may not. The commands below do the same by hand.
+Every release is built with `tools/release/build.sh <target>`, where the target is `linux`, `macos`, `windows` or `android` with `-x86_64` or `-arm64`. A tag that matches `VERSION`, such as `alpha-v0.1.6`, builds, tests and publishes all of them. Every target comes in two editions: packages without a suffix do not contain `tsubasa` and may be used commercially, those with `-noncommercial` contain it and may not. The commands below do the same by hand.
 
 ```sh
 # Static Linux x86-64 musl, needs no glibc
@@ -113,6 +121,12 @@ systemd-run --user --scope -p CPUQuota=1280% -p MemoryHigh=75% -p MemoryMax=80% 
   env REALGCC=/usr/bin/gcc CC_x86_64_unknown_linux_musl=musl-gcc \
   TARGET_LD="/usr/bin/musl-gcc -static -Wl,--defsym=_dl_find_object=0" \
   cargo build --release --locked --target x86_64-unknown-linux-musl --bin calibox-core -j 12
+```
+
+```sh
+# macOS Apple Silicon / Intel (see examples/macos.yaml)
+tools/release/build.sh macos-arm64 standard
+tools/release/build.sh macos-x86_64 standard
 ```
 
 ```sh

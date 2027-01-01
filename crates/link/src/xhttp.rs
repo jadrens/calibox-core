@@ -1606,7 +1606,16 @@ impl Target {
             );
         }
         if !cookies.is_empty() {
-            headers.insert(header::COOKIE, HeaderValue::from_str(&cookies.join("; "))?);
+            let mut merged = Vec::new();
+            for existing in headers.get_all(header::COOKIE) {
+                if let Ok(value) = existing.to_str() {
+                    for part in value.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+                        merged.push(part.to_owned());
+                    }
+                }
+            }
+            merged.extend(cookies);
+            headers.insert(header::COOKIE, HeaderValue::from_str(&merged.join("; "))?);
         }
         let uri = match self.http {
             HttpVersion::H2 => url(&path, &query),
@@ -2216,10 +2225,14 @@ fn respond(status: StatusCode, headers: HeaderMap, body: XBody) -> Response<XBod
 
 fn host_only(host: &str) -> &str {
     if let Some(rest) = host.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest);
+        return rest.split_once(']').map_or(host, |(h, _)| h);
     }
     match host.rsplit_once(':') {
-        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some((h, port))
+            if !h.contains(':') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            h
+        }
         _ => host,
     }
 }
@@ -2411,7 +2424,7 @@ impl Server {
                 Some(authority) => authority.as_str(),
                 None => header_str(rh, "host"),
             };
-            if !host_only(host).eq_ignore_ascii_case(&s.host) {
+            if !host_only(host).eq_ignore_ascii_case(host_only(&s.host)) {
                 return empty(StatusCode::NOT_FOUND);
             }
         }
@@ -3763,6 +3776,163 @@ mod tests {
                 })
                 .await;
                 assert!(ended.is_ok(), "{http:?} {mode}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_matching_accepts_ports_and_ipv6_literals() -> Result<()> {
+        use serde_json::json;
+        assert_eq!(host_only("x.example"), "x.example");
+        assert_eq!(host_only("x.example:8443"), "x.example");
+        assert_eq!(host_only("[::1]"), "::1");
+        assert_eq!(host_only("[2001:db8::1]:8443"), "2001:db8::1");
+        assert_eq!(host_only("::1"), "::1");
+        assert_eq!(host_only("2001:db8::1"), "2001:db8::1");
+
+        for http in [HttpVersion::H1, HttpVersion::H2] {
+            for host in ["x.example:8443", "[::1]", "[2001:db8::1]:8443"] {
+                let cfg = json!({
+                    "path": "/xh",
+                    "host": host,
+                    "mode": "stream-one",
+                    "sc-max-each-post-bytes": 30000
+                });
+                roundtrip(cfg.clone(), cfg, http)
+                    .await
+                    .with_context(|| format!("{http:?} {host}"))?;
+            }
+        }
+
+        let (v6_port, _) = echo_server(json!({
+            "path": "/xh",
+            "host": "[::1]:8443",
+            "mode": "stream-one"
+        }))
+        .await?;
+        let mut unbracketed = raw_request(
+            v6_port,
+            format!(
+                "POST /xh/?x_padding={} HTTP/1.1\r\nHost: ::1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+                "X".repeat(200)
+            ),
+        )
+        .await?;
+        let mut v6_out = Vec::new();
+        unbracketed.read_to_end(&mut v6_out).await?;
+        ensure!(
+            v6_out.starts_with(b"HTTP/1.1 200") && v6_out.ends_with(b"2\r\nhi\r\n0\r\n\r\n"),
+            "unexpected IPv6 response: {}",
+            String::from_utf8_lossy(&v6_out)
+        );
+
+        let (port, _) = echo_server(json!({
+            "path": "/xh",
+            "host": "x.example:8443",
+            "mode": "packet-up"
+        }))
+        .await?;
+        let mut bad = raw_request(
+            port,
+            "GET /xh/abc HTTP/1.1\r\nHost: other.example:8443\r\nConnection: close\r\n\r\n".into(),
+        )
+        .await?;
+        let mut out = Vec::new();
+        bad.read_to_end(&mut out).await?;
+        ensure!(
+            out.starts_with(b"HTTP/1.1 404"),
+            "unexpected response: {}",
+            String::from_utf8_lossy(&out)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cookie_placement_preserves_configured_cookie_headers() -> Result<()> {
+        use serde_json::json;
+        for http in [HttpVersion::H1, HttpVersion::H2] {
+            let cfg = json!({
+                "path": "/xh",
+                "mode": "packet-up",
+                "headers": { "Cookie": "pref=1;lang=en" },
+                "session-id-placement": "cookie",
+                "session-id-table": "base36",
+                "session-id-length": "12-16",
+                "seq-placement": "cookie",
+                "uplink-data-placement": "cookie",
+                "x-padding-obfs-mode": true,
+                "x-padding-placement": "cookie",
+                "sc-min-posts-interval-ms": 0,
+                "sc-max-each-post-bytes": 1024,
+                "server-max-header-bytes": 16384
+            });
+            let seen: Arc<Mutex<Vec<HeaderMap>>> = Arc::new(Mutex::new(Vec::new()));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            let server = Server::new(settings(cfg.clone())?);
+            let on_stream: OnStream = Arc::new(|stream, _| {
+                tokio::spawn(async move {
+                    let (mut r, mut w) = tokio::io::split(stream);
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                    let _ = w.shutdown().await;
+                });
+            });
+            let seen_srv = seen.clone();
+            tokio::spawn(async move {
+                while let Ok((stream, source)) = listener.accept().await {
+                    let (server, on_stream, seen_srv) =
+                        (server.clone(), on_stream.clone(), seen_srv.clone());
+                    tokio::spawn(async move {
+                        let mut builder =
+                            hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
+                        builder.http1().max_buf_size(20480);
+                        builder.http2().max_header_list_size(20480);
+                        let svc = hyper::service::service_fn(|req: Request<Incoming>| {
+                            seen_srv.lock().unwrap().push(req.headers().clone());
+                            let (server, on_stream) = (server.clone(), on_stream.clone());
+                            async move {
+                                Ok::<_, Infallible>(server.handle(req, source, on_stream).await)
+                            }
+                        });
+                        let _ = builder.serve_connection(TokioIo::new(stream), svc).await;
+                    });
+                }
+            });
+
+            let client = Client::new(
+                ClientTarget {
+                    server: "127.0.0.1".into(),
+                    port,
+                    settings: settings(cfg)?,
+                    tls: None,
+                    tls_server_name: None,
+                    http,
+                },
+                None,
+            );
+            let mut stream = client.open(Arc::new(Tcp)).await?;
+            stream.write_all(b"cookie-echo").await?;
+            let mut echoed = [0u8; 11];
+            tokio::time::timeout(Duration::from_secs(5), stream.read_exact(&mut echoed))
+                .await
+                .with_context(|| format!("{http:?} echo"))??;
+            assert_eq!(&echoed, b"cookie-echo");
+            drop(stream);
+
+            let captured = seen.lock().unwrap().clone();
+            assert!(
+                captured.len() >= 2,
+                "{http:?}: expected download + upload requests"
+            );
+            for headers in &captured {
+                if http == HttpVersion::H1 {
+                    assert_eq!(headers.get_all(header::COOKIE).iter().count(), 1);
+                }
+                assert_eq!(cookie(headers, "pref").as_deref(), Some("1"), "{http:?}");
+                assert_eq!(cookie(headers, "lang").as_deref(), Some("en"), "{http:?}");
+                assert!(cookie(headers, "x_session").is_some(), "{http:?}");
+                assert!(cookie(headers, "x_padding").is_some(), "{http:?}");
             }
         }
         Ok(())

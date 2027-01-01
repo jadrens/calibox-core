@@ -1393,9 +1393,9 @@ async fn quic_datagram_reader_resumes_across_cancellation() -> Result<()> {
         let conn = server_ep.accept().await.unwrap().await.unwrap();
         let (mut send, _recv) = conn.accept_bi().await.unwrap();
         send.write_all(&[0x00]).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(45)).await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
         send.write_all(&[0x05, b'h', b'e']).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(45)).await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
         send.write_all(b"llo").await.unwrap();
         send.finish().unwrap();
         conn.closed().await;
@@ -1407,13 +1407,13 @@ async fn quic_datagram_reader_resumes_across_cancellation() -> Result<()> {
     let mut reader = QuicDgramReader::new(c_recv);
 
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), reader.read_message())
+        tokio::time::timeout(Duration::from_millis(80), reader.read_message())
             .await
             .is_err()
     );
-    tokio::time::sleep(Duration::from_millis(35)).await;
+    tokio::time::sleep(Duration::from_millis(140)).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(15), reader.read_message())
+        tokio::time::timeout(Duration::from_millis(60), reader.read_message())
             .await
             .is_err()
     );

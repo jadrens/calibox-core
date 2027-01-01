@@ -6,7 +6,7 @@
 
 pub(crate) mod carrier;
 pub(crate) mod device;
-mod dial;
+pub(crate) mod dial;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) mod envelope;
 pub(crate) mod fastopen;

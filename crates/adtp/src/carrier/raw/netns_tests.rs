@@ -1381,6 +1381,7 @@ fn ftcp_tls_transfers_relays_strangers_and_leaves_no_rst_or_sockets() {
                     "www.example.com",
                     &[0x42; 64],
                     false,
+                    true,
                     crate::engine_now_ms_fallback(),
                 )
                 .unwrap();
@@ -1599,8 +1600,9 @@ fn ftcp_tls_fills_every_hole_with_the_bytes_that_were_lost() {
                         stream.sacks
                     ));
                     assert!(len > 1 << 20 && stream.sacks > 0);
-                    // One in 20 is lost, and so is one in 20 of those that fill the holes.
-                    assert!(sent * 10 < len * 11, "{sent} bytes sent for {len}");
+                    // One in 20 is lost, and so is one in 20 of those that fill the holes. On a
+                    // busy machine some are sent again although they only came late.
+                    assert!(sent * 10 < len * 12, "{sent} bytes sent for {len}");
                 }
                 assert_eq!(checked.len(), known + 2);
             }

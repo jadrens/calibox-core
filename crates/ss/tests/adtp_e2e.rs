@@ -5,9 +5,7 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use base64::Engine as _;
-use calibox_ss::{
-    Inbound, Proxy, outbound_with, prepare_with_options, prepare_with_perf, validate,
-};
+use calibox_ss::{Inbound, Proxy, outbound_with, prepare_with_perf, validate};
 use calibox_transport::{Flow, Handler, Origin, Stream, Target};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -772,7 +770,7 @@ async fn an_inbound_on_one_interface_keeps_its_disguise() -> Result<()> {
         "password": key,
         "transport": { "type": "adtp-udp-quic", "config": { "cipher": "auto", "psks": [psk] } }
     }))?;
-    let serve = prepare_with_options(
+    let serve = calibox_ss::prepare_with_options(
         listen,
         "ss2022-adtp-in".into(),
         "ss2022",

@@ -29,6 +29,7 @@ inbounds:
     # users:                                    # 多用户凭据列表
     #   - name: alice
     #     password: '<password>'
+    #   - user: bob                             # 或引用顶层 users
     # transport: udp                            # udp | faketcp | auto（faketcp/auto 仅限 Linux）．默认：udp
     # ports: '15300-15310'                      # 额外多端口列表或区间（最多 64 个端口）
     # workers: 1                                # Linux SO_REUSEPORT 接收协程数．默认：1
@@ -57,6 +58,8 @@ inbounds:
     # report-interval: 0                        # 统计日志输出间隔秒数（0 关闭）
     # carry-listen: '0.0.0.0:15443'             # 中继链入口 UDP 监听地址（须与 carry-password 同时配置）
     # carry-password: '<carry-password>'        # 中继链入口共享口令
+    # ext:                                      # 超出 Tsubasa 协议的参数．默认：无
+    #   send-earlydata: false                   # 发放一次性凭据，接受首包中的数据．默认：false
 ```
 
 Tsubasa v2 入站（实验特性，只有文件名带 `-noncommercial` 的安装包，或启用 `--features tsubasa` 编译的程序才支持，不可商用）．服务端会自动识别客户端采用的裸包、外层混淆、QUIC 伪装或 FakeTCP TLS 1.3 记录伪装并按相同封装应答．
@@ -79,7 +82,7 @@ Tsubasa v2 入站（实验特性，只有文件名带 `-noncommercial` 的安装
 
 **`password` / `users`**: `string` / `对象列表`
 
-共享口令或多用户列表，至少配置其中之一，口令不能为空．`users` 中每一项包含 `password` 与可选的 `name`．
+共享口令或多用户列表，至少配置其中之一，口令不能为空．`users` 中每一项包含 `password` 与可选的 `name`，或者用 `user` 引用顶层 [`users`](/docs/config/users/)，使用其 `password`．引用顶层用户时不能再设置 `password` 共享口令．
 
 **`transport`**: `string`
 
@@ -152,3 +155,20 @@ Linux 下每个 UDP 端口通过 `SO_REUSEPORT` 并行接收的协程数．可�
 **`carry-listen` / `carry-password`**: `string`
 
 多跳中继链入口的 UDP 监听地址（`IP:port`）及外层中继口令，两者必须同时配置．
+
+**`ext`**: [`object`](#ext)
+
+超出 Tsubasa 协议的参数．可选．
+
+## `ext`
+
+```yaml
+ext:
+  send-earlydata: false                   # 发放一次性凭据，接受首包中的数据．默认：false
+```
+
+超出 Tsubasa 协议的参数，官方 Tsubasa 不支持．两端都要开启，只有一端开启时按普通 Tsubasa 工作．
+
+**`send-earlydata`**: `boolean`
+
+是否接受客户端随首包发送的数据．默认为 `false`．开启后，服务端通过已建立的会话向客户端发放一次性凭据，客户端下次连接时不再握手，第一个包就可以带数据．每份凭据只能建立一个会话，录下的数据包无法重放．凭据只保存在内存中，24 小时内有效，服务端重启后失效．

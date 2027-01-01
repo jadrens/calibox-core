@@ -14,4 +14,4 @@ With `driver` alone or in a list, an inbound also occupies the UDP port of the s
 
 **`tfo`**: `boolean | 'auto'`
 
-Whether to send the handshake and the first data inside the `SYN`, which saves one round trip on a new connection. Only for `adtp-ftcp`, and needed on both ends. See [TCP Fast Open](/docs/protocols/adtp/#tcp-fast-open) for how it works and its limits. Default value is `false`. `auto` is the same as `true`, which always pauses it after a loss.
+Whether to send the handshake and the first data inside the `SYN`, which saves one round trip on a new connection. For `adtp-ftcp` and `adtp-ftcp-tls`, and needed on both ends. With `adtp-ftcp-tls`, the server also needs `sysctl net.ipv4.tcp_fastopen=3`, and a handshake inside the `SYN` has no post-quantum key exchange. See [TCP Fast Open](/docs/protocols/adtp/#tcp-fast-open) for how it works and its limits. Default value is `false`. `auto` is the same as `true`, which always pauses it after a loss.

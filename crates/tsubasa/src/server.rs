@@ -31,9 +31,9 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::crypto::{
-    CAP_312, CAP_ALL_STRIPES, CAP_ANY_CUT, CAP_BRIEF, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_STREAM,
-    CAP_TWO_KEYS, DATA_OVERHEAD, HANDSHAKE_MIN_LEN, MAX_PATHS, Psk, ReplayCache, Session,
-    is_handshake_init, peek_session_id,
+    CAP_312, CAP_ALL_STRIPES, CAP_ANY_CUT, CAP_BRIEF, CAP_CARRY, CAP_DATAGRAM, CAP_PQ, CAP_RESUME,
+    CAP_STREAM, CAP_TWO_KEYS, DATA_OVERHEAD, HANDSHAKE_MIN_LEN, MAX_PATHS, Psk, ReplayCache,
+    Session, is_handshake_init, peek_session_id,
 };
 use crate::faketcp::{DoubtHandler, GiveFn, ServerListener, canonical_addr, canonical_ip};
 use crate::link::{
@@ -51,6 +51,7 @@ use crate::pathmemory::PathMemory;
 use crate::ports::{BatchSocket, bind_udp_reuseport, parse_port_range};
 use crate::sizing::{self, Window, WindowSpec};
 use crate::stream::{Config as StreamConfig, PeerReads, ReserveFn, StreamConn, TsubasaStream};
+use crate::tickets::{self, Tickets};
 use crate::{Inbound, LookMode, Transport};
 
 const UDP_SOCKET_BUFFER: usize = 7 * 1024 * 1024;
@@ -1130,8 +1131,35 @@ struct ServerState {
     idle_timeout: Duration,
     session_idle: Duration,
     plain_server_caps: u64,
+    /// With `ext.send-earlydata`.
+    tickets: Option<Arc<Tickets>>,
     declared_ports: Vec<u16>,
     base_sizing: sizing::Params,
+}
+
+impl ServerState {
+    /// The session `sid`. `packet`, without its shape, may be the first of one that a ticket
+    /// promised.
+    fn session(
+        self: &Arc<Self>,
+        sid: u32,
+        packet: &[u8],
+        shaper: impl FnOnce() -> WireShaper,
+        reply: &ReplyTarget,
+        now: Instant,
+    ) -> Option<Arc<ServerSession>> {
+        let known = || self.sessions.read().get(&sid).cloned();
+        known().or_else(|| {
+            self.tickets
+                .as_ref()?
+                .redeem(sid, packet, |user_idx, session| {
+                    reply.confirm_mine();
+                    register_session(user_idx, session, shaper(), reply.clone(), "", now, self)
+                })
+                // Another packet of it may have been faster.
+                .or_else(known)
+        })
+    }
 }
 
 struct ServerGuard {
@@ -1197,6 +1225,9 @@ async fn run(
     let mut base_caps = CAP_STREAM | CAP_ALL_STRIPES | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
     if config.allow_udp {
         base_caps |= CAP_DATAGRAM;
+    }
+    if config.ext.send_earlydata {
+        base_caps |= CAP_RESUME;
     }
     let mut plain_server_caps = base_caps;
     if config.pq || config.look != LookMode::None {
@@ -1276,6 +1307,10 @@ async fn run(
         idle_timeout,
         session_idle,
         plain_server_caps,
+        tickets: config
+            .ext
+            .send_earlydata
+            .then(|| Arc::new(Tickets::default())),
         declared_ports: ports,
         base_sizing,
     });
@@ -1696,15 +1731,16 @@ fn try_dispatch_session_or_init(
             // (collision probability 2^-63 per user). Even if the session has just expired,
             // never leak late packets carrying our own derived CID to an external `look-site`.
             matched_known_cid = true;
-            let Some(ss) = state.sessions.read().get(&sid).cloned() else {
+            let Some(mut inner) = uk.short_hdr.unwrap(wire) else {
+                continue;
+            };
+            let shaper = || WireShaper::QuicShort(Arc::clone(&uk.short_hdr));
+            let Some(ss) = state.session(sid, &inner, shaper, base_reply, now) else {
                 continue;
             };
             if ss.user_idx != user_idx {
                 continue;
             }
-            let Some(mut inner) = uk.short_hdr.unwrap(wire) else {
-                continue;
-            };
             if let Ok(outcome) = ss.link.open_unwrapped(&mut inner, 9, now) {
                 let shaper = WireShaper::QuicShort(Arc::clone(&uk.short_hdr));
                 handle_outcome(&ss, base_reply.clone(), shaper, now, outcome, state);
@@ -1757,15 +1793,16 @@ fn try_dispatch_session_or_init(
             if sid == 0 {
                 continue;
             }
-            let Some(ss) = state.sessions.read().get(&sid).cloned() else {
+            let Some(mut inner) = uk.obfs_plain.unwrap(wire) else {
+                continue;
+            };
+            let shaper = || WireShaper::Obfs(Arc::clone(uk.obfs_for_wire(wire, under_tcp)));
+            let Some(ss) = state.session(sid, &inner, shaper, base_reply, now) else {
                 continue;
             };
             if ss.user_idx != user_idx {
                 continue;
             }
-            let Some(mut inner) = uk.obfs_plain.unwrap(wire) else {
-                continue;
-            };
             if let Ok(outcome) = ss.link.open_unwrapped(&mut inner, OBFS_OVERHEAD, now) {
                 let obfs = Arc::clone(uk.obfs_for_wire(wire, under_tcp));
                 let shaper = WireShaper::Obfs(obfs);
@@ -1786,7 +1823,7 @@ fn try_dispatch_session_or_init(
     let mut own;
     if let Some(sid) = peek_session_id(wire)
         && sid != 0
-        && let Some(ss) = state.sessions.read().get(&sid).cloned()
+        && let Some(ss) = state.session(sid, wire, || WireShaper::None, base_reply, now)
         && let Ok(outcome) = {
             own = wire.to_vec();
             ss.link.open_unwrapped(&mut own, 0, now)
@@ -2018,7 +2055,7 @@ fn register_session(
     sni: &str,
     now: Instant,
     state: &Arc<ServerState>,
-) {
+) -> Arc<ServerSession> {
     if !sni.is_empty() {
         state.visitor_relay.note_client_sni(sni);
     }
@@ -2079,19 +2116,18 @@ fn register_session(
         link.set_apart(Some(0), false);
     }
 
-    state.sessions.write().insert(
-        sid,
-        Arc::new(ServerSession {
-            user_idx,
-            link,
-            default_reply: RwLock::new(reply),
-            path_replies,
-            tcp_paths: AtomicU32::new(tcp_paths),
-            client_alone: AtomicBool::new(false),
-            pq_exchange: Mutex::new(pq_exchange),
-            last_seen: RwLock::new(now),
-        }),
-    );
+    let session = Arc::new(ServerSession {
+        user_idx,
+        link,
+        default_reply: RwLock::new(reply),
+        path_replies,
+        tcp_paths: AtomicU32::new(tcp_paths),
+        client_alone: AtomicBool::new(false),
+        pq_exchange: Mutex::new(pq_exchange),
+        last_seen: RwLock::new(now),
+    });
+    state.sessions.write().insert(sid, Arc::clone(&session));
+    session
 }
 
 fn handle_outcome(
@@ -2298,9 +2334,20 @@ fn create_server_stream_conn(
     let handler = Arc::clone(&state.handler);
     let idle_timeout = state.idle_timeout;
     let stream_conns = Arc::clone(&state.stream_conns);
+    let tickets = state.tickets.clone();
 
     tokio::spawn(async move {
-        while let Ok(stream) = conn.accept().await {
+        while let Ok(mut stream) = conn.accept().await {
+            if stream.addr() == tickets::ADDRESS
+                && let Some(tickets) = &tickets
+            {
+                let ticket = tickets.issue(user_idx, cur.read().link.session());
+                tokio::spawn(async move {
+                    let _ = stream.write_all(&ticket).await;
+                    let _ = stream.shutdown().await;
+                });
+                continue;
+            }
             let source = cur.read().default_reply.read().peer_addr();
             let addr = stream.addr().to_owned();
             let (addr, is_udp) = match addr.strip_prefix(UDP_PREFIX) {
@@ -2790,6 +2837,7 @@ mod tests {
                 idle_timeout: Duration::from_secs(10),
                 session_idle: Duration::from_secs(180),
                 plain_server_caps: caps,
+                tickets: None,
                 declared_ports: vec![12345],
                 base_sizing: crate::link::default_sizing(1320, 0),
             })

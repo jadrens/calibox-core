@@ -5,7 +5,7 @@ resolver = "3"
 
 [workspace.package]
 # Also for the crates that report the version of the core.
-version = "0.1.5"
+version = "0.1.6"
 
 [package]
 name = "calibox-core"
@@ -73,6 +73,9 @@ calibox-kernel-module = { path = "crates/kernel-module" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+calibox-macos = { path = "crates/macos" }
 
 [target.'cfg(windows)'.dependencies]
 time = { version = "0.3", features = ["formatting", "local-offset"] }

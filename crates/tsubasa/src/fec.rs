@@ -27,6 +27,7 @@ struct GfTables {
     hi_nib: Box<[[u8; 16]; 256]>,
     /// 8×8 GF(2) multiplication matrices matching `internal/fec/kernel_amd64.go:84-100`
     /// for `GF2P8AFFINEQB` (row for bit `i` of product sits in byte `7 - i`).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     affine: Box<[u64; 256]>,
 }
 

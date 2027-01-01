@@ -49,6 +49,9 @@ pub const CAP_TWO_KEYS: u64 = 1 << 16;
 pub const CAP_ANY_CUT: u64 = 1 << 20;
 /// Capability bit: reads a reception report in its short form (`PROTOCOL.md` §5.3 bit 25).
 pub const CAP_BRIEF: u64 = 1 << 25;
+/// Capability bit of `ext.send-earlydata`, not in the protocol: the server gives out tickets for
+/// sessions without a handshake.
+pub const CAP_RESUME: u64 = 1 << 48;
 /// Default capabilities announced by this build.
 pub const CAPABILITIES: u64 =
     CAP_PQ | CAP_STREAM | CAP_DATAGRAM | CAP_ALL_STRIPES | CAP_TWO_KEYS | CAP_ANY_CUT | CAP_BRIEF;
@@ -895,6 +898,42 @@ impl std::fmt::Debug for Session {
 }
 
 impl Session {
+    /// A session by a random key that both ends got over another one. That one was as safe from
+    /// quantum computers as it gets, so that no upgrade follows.
+    pub(crate) fn without_handshake(
+        key: &[u8; PSK_SIZE],
+        sid: u32,
+        initiator: bool,
+        version: u8,
+        caps: u64,
+        peer_caps: u64,
+    ) -> Self {
+        let psk = Psk::from_raw(*key);
+        let none = [0u8; PUB_SIZE];
+        let peer_caps = peer_caps & !CAP_PQ;
+        build_session(
+            &psk, key, &none, &none, sid, initiator, version, caps, peer_caps,
+        )
+    }
+
+    /// Whether the other end sealed `pkt`. Nothing changes by it.
+    pub(crate) fn is_from_peer(&self, pkt: &[u8]) -> bool {
+        if pkt.len() < DATA_OVERHEAD || pkt[..4] != self.id.to_be_bytes() {
+            return false;
+        }
+        let ctr = u64::from_be_bytes(pkt[4..HEADER_SIZE].try_into().unwrap());
+        let Some(keys) = self.state.lock().phases[usize::from(parse_counter(ctr).0)].clone() else {
+            return false;
+        };
+        keys.recv
+            .open_in_place(
+                AwsNonce::assume_unique_for_key(nonce_for(ctr)),
+                Aad::from(&pkt[..HEADER_SIZE]),
+                &mut pkt[HEADER_SIZE..].to_vec(),
+            )
+            .is_ok()
+    }
+
     /// Returns the random nonzero 4-byte session identifier.
     pub fn id(&self) -> u32 {
         self.id

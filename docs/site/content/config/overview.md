@@ -343,7 +343,7 @@ inbounds:                                       # 入站监听器列表（至少
     #     max-paths: 8                          # 单连接最多允许的已验证路径数（1..=8，默认 8；设为 1 禁用多套接字/端口跳跃）
     #     # tun-name: adtp0                     # [可选，仅 ftcp-mode 可能选中 tun 时] ADTP 专用 TUN 虚拟网卡名（省略时自动生成如 adtps<port>）[需 root / CAP_NET_ADMIN]
     #     # tun-ip: '100.127.250.1/30'          # [可选，仅 ftcp-mode 可能选中 tun 时] 专用 TUN 点对点网段 CIDR（形如 IP/xx，禁止填 0.0.0.0：/xx 为子网前缀长度，IPv4 为 1..=30，IPv6 为 1..=126，斜杠前主机 IP 如 .1 赋给内核侧 TUN 网卡，同子网相邻主机 IP 如 .2 由 ADTP 用户态 Fake-TCP 栈使用；省略时自动分配无冲突的 100.127.x.1/30）[需 root / CAP_NET_ADMIN]
-    #     # tfo: false                          # [可选，仅 adtp-ftcp] TCP Fast Open（true / false / auto），把握手和首包数据放进 SYN，两端都要开启（默认 false）
+    #     # tfo: false                          # [可选，仅 adtp-ftcp / adtp-ftcp-tls] TCP Fast Open（true / false / auto），把握手和首包数据放进 SYN，两端都要开启（默认 false）
     #     allow-zero-rtt: true                  # 是否允许客户端 0-RTT 携带首包数据（默认 true）
     #     replay-window-ms: 30000               # 握手防重放时间窗口毫秒数（1..=300000，默认 30000）
     #     replay-cache-capacity: 65536          # 防重放缓存容量条数（>= 16，默认 65536）
@@ -490,6 +490,8 @@ inbounds:                                       # 入站监听器列表（至少
   #   auth-timeout: 3s                          # 客户端完成认证的超时上限（默认 3s）
   #   congestion-control: cubic                 # QUIC 拥塞控制算法：cubic（默认）| bbr | new_reno
   #   zero-rtt-handshake: false                 # 是否允许 QUIC 0-RTT 握手（默认 false）
+  #   ext:
+  #     send-earlydata: false                   # 接受首包中的数据（默认 false）
   #   heartbeat: 10s                            # TUIC 心跳帧发送间隔（默认 10s）
   #   idle-timeout: 30s                         # QUIC 连接空闲关闭超时（默认 30s）
   #   # keep-alive-period: 10s                  # [可选] QUIC 传输层保活间隔（0 或省略为关闭）
@@ -848,7 +850,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   #     # ebpf-object: built-in             # [可选，仅 Linux 且 ftcp-mode 可能选中 driver 时] eBPF 对象：built-in（默认，内置 adtp_mimic.o）或自定义 .o 路径 [需 root]
   #   #     # tun-name: adtp0                   # [可选，仅 ftcp-mode 可能选中 tun 时] ADTP 专用 TUN 网卡名（省略时自动生成）[需 root]
   #   #     # tun-ip: '100.127.250.1/30'        # [可选，仅 ftcp-mode 可能选中 tun 时] 专用 TUN 点对点 CIDR（IP/xx，禁止 0.0.0.0：斜杠前赋给内核 TUN，相邻主机 IP 供用户态 Fake-TCP 栈使用；省略自动分配）[需 root]
-  #   #     # tfo: false                          # [可选，仅 adtp-ftcp] TCP Fast Open（true / false / auto），把握手和首包数据放进 SYN，两端都要开启（默认 false）
+  #   #     # tfo: false                          # [可选，仅 adtp-ftcp / adtp-ftcp-tls] TCP Fast Open（true / false / auto），把握手和首包数据放进 SYN，两端都要开启（默认 false）
   #   #     send-earlydata: true                # 是否启用客户端 0-RTT 首包发送（默认 true，adtp-udp-quic 默认 false）
   #   #     mode: fec                           # 传输模式：fec（默认）| retransmit
   #   #     dial: 0                             # 修复包多少（-100..=100，默认 0；负值多发、少等待，正值少发；仅 mode: fec 允许非 0；由客户端决定）
@@ -958,6 +960,8 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   # udp-over-stream-version: 2              # [可选] 配合 udp-over-stream: true 指定协议版本：1 | 2（默认 2）
   #   congestion-control: cubic                 # QUIC 拥塞控制算法：cubic（默认）| bbr | new_reno
   #   zero-rtt-handshake: false                 # 是否启用 QUIC 0-RTT 握手（默认 false）
+  #   ext:
+  #     send-earlydata: false                   # 重连时随首包发送数据（默认 false）
   #   heartbeat: 10s                            # TUIC 心跳帧间隔（整数秒或时长字符串，默认 10s）
   #   idle-timeout: 30s                         # QUIC 连接空闲关闭超时（默认 30s）
   #   # keep-alive-period: 10s                  # [可选] QUIC 传输层保活间隔（0 或省略为关闭）
@@ -1379,7 +1383,7 @@ route:                                          # 路由规则列表（从上到
 #     fullcone: false                           # 是否为 TUN 直连 IP 目标的 UDP 会话启用 Fullcone 端点无关 NAT（默认 false）
 #     auto-route: true                          # 是否通过 Netlink 自动接管策略路由与 systemd-resolved DNS（默认 false） [需 root / CAP_NET_ADMIN]
 #     strict-route: false                       # 是否启用严格防泄漏路由（阻断未配置地址族流量，依赖 auto-route，默认 false） [需 root / CAP_NET_ADMIN]
-#     auto-route-lan: false                     # 是否将本机局域网子网也导入 TUN（默认 false；开启前必须在 route-exclude-address 或 linux.exclude-interface 排除物理网关，依赖 auto-route/auto-redirect） [需 root / CAP_NET_ADMIN]
+#     auto-route-lan: false                     # 是否将本机局域网子网也导入 TUN（默认 false；开启前必须在 route-exclude-address 或 linux.exclude-interface 排除物理网关，依赖 auto-route/auto-redirect） [Linux / macOS / Windows]
 #     linux:                                    # 仅对 Linux 和 Android 有效，其他系统忽略
 #       route-mode: black                       # 可选 white、contra-tun 或 all-tun，均依赖 auto-route，仅 Linux（默认 black）
 #       auto-redirect: false                    # 是否通过 Netlink nf_tables 启用内核级 TCP 重定向、UDP/ICMP 打标导流与 DNS DNAT（默认 false） [需 root / CAP_NET_ADMIN]
@@ -1390,6 +1394,6 @@ route:                                          # 路由规则列表（从上到
 #       routing-mark: 2026                      # 自动路由开启时注入所有出站套接字的防回环标记 SO_MARK（1..=2147483647） [需 root / CAP_NET_ADMIN 或 CAP_NET_RAW]
 #       auto-redirect-input-mark: 0x2023        # auto-redirect UDP/ICMP 防火墙打标导流标记（默认 0x2023，1..=2147483647，不可与 routing-mark 相同） [需 root / CAP_NET_ADMIN]
 #     route-exclude-address: [172.31.0.0/16, 'fd31::/64'] # 从自动路由/重定向中豁免的目标 CIDR 网段列表（依赖 auto-route 或 auto-redirect） [需 root / CAP_NET_ADMIN]
-#   system-proxy:                               # [可选] 桌面环境（GNOME gsettings）系统代理自动设置
+#   system-proxy:                               # [可选] 桌面环境（GNOME gsettings / macOS networksetup / Windows WinINET）系统代理自动设置
 #     inbound: local-mixed                      # 引用的本地代理入站名（仅支持 http、socks5 或 mixed 类型入站）
 ```

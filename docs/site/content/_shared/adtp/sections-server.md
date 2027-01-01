@@ -96,4 +96,4 @@ transport:
   <!-- quote: adtp/yaml-ftcp-tls-server -->
 ```
 
-使用 [`adtp-udp`](#type-adtp-udp) 的通用字段，以及 [`target`](#target)（或 [`http-target`](#http-target)）和 [`ftcp-mode`](#ftcp-mode)．`psks` 必填，`target` 与 `http-target` 必须二选一，`cipher` 不能为 `none`，服务端仅支持 Linux 的 `ftcp-mode: raw`（`auto` 会自动选 `raw`，其他模式直接报错），不支持 `tfo` 和 `allow-udp-fallback`．每台服务器应使用不同的 PSK．
+使用 [`adtp-udp`](#type-adtp-udp) 的通用字段，以及 [`target`](#target)（或 [`http-target`](#http-target)）、[`ftcp-mode`](#ftcp-mode) 和 `tfo`．`psks` 必填，`target` 与 `http-target` 必须二选一，`cipher` 不能为 `none`，服务端仅支持 Linux 的 `ftcp-mode: raw`（`auto` 会自动选 `raw`，其他模式直接报错），不支持 `allow-udp-fallback`．每台服务器应使用不同的 PSK．

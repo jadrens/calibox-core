@@ -27,7 +27,8 @@ outbounds:
     server: edge.example.org                    # 域名或 IP．必填
     port: 443                                   # 1-65535．必填
     # servers: ['edge2.example.org:443']        # 备用服务器地址列表（host:port）
-    password: '<password>'                      # 共享口令．必填
+    password: '<password>'                      # 共享口令．没有 user 时必填
+    # user: alice                               # 代替 password，引用顶层 users
     # transport: udp                            # udp | faketcp | auto（faketcp 仅限 Linux 与 Windows x86_64）．默认：udp
     # allow-udp: true                           # 转发 UDP．默认：true
     # pq: true                                  # ML-KEM-768 后量子密钥升级．默认：true
@@ -58,6 +59,8 @@ outbounds:
     # interface-name: eth0                      # 绑定出站物理网卡，避免被本机 TUN 捕获
     # bind-address: '192.0.2.10'                # 绑定出站源 IP
     # routing-mark: 255                         # 出站 SO_MARK 路由标记
+    # ext:                                      # 超出 Tsubasa 协议的参数．默认：无
+    #   send-earlydata: false                   # 重连时随首包发送数据．默认：false
 ```
 
 Tsubasa v2 出站（实验特性，只有文件名带 `-noncommercial` 的安装包，或启用 `--features tsubasa` 编译的程序才支持，不可商用）．基于无单包重传的 GF(256) 条带流协议，不支持 `dialer-proxy`．
@@ -76,7 +79,11 @@ Tsubasa v2 出站（实验特性，只有文件名带 `-noncommercial` 的安装
 
 **`password`**: `string`
 
-预共享口令（经 Argon2id 派生会话密钥）．必填，不能为空．
+预共享口令（经 Argon2id 派生会话密钥）．必填，不能为空，也可以改用 `user`．
+
+**`user`**: `string` | `object`
+
+引用顶层 [`users`](/docs/config/users/) 中的用户，使用其 `password`．可选，不能与 `password` 同时使用．
 
 **`transport`**: `string`
 
@@ -133,3 +140,26 @@ Tsubasa v2 出站（实验特性，只有文件名带 `-noncommercial` 的安装
 **`via` / `via-password`**: `string`
 
 前置 Tsubasa 中继节点的 `host:port` 与中继口令，对应服务端的 `carry-listen` 和 `carry-password`．
+
+**`ext`**: [`object`](#ext)
+
+超出 Tsubasa 协议的参数．可选．
+
+## `ext`
+
+```yaml
+ext:
+  send-earlydata: false                   # 重连时随首包发送数据．默认：false
+```
+
+超出 Tsubasa 协议的参数，官方 Tsubasa 不支持．两端都要开启，只有一端开启时按普通 Tsubasa 工作．
+
+**`send-earlydata`**: `boolean`
+
+重新连接时是否跳过握手，直接随首包发送数据．默认为 `false`．第一次连接仍是普通握手．之后断线重连时，`transport: udp` 约一次往返即可收到首次响应，`faketcp` 还需要先完成 TCP 握手．
+
+服务端不认识凭据时（例如重启之后），客户端自动改为普通握手并重发数据，不会丢失或重复，只是这一次会更慢．
+
+以下情况仍使用普通握手：通过 `via` 中继，以及 FakeTCP 上的 `look: quic` 或 `look: tls`，因为 TLS 连接必须以 `ClientHello` 开头．
+
+在 `look: quic` 下，这样的连接不含 QUIC 握手，看起来像是一条已有的 QUIC 连接更换了端口．

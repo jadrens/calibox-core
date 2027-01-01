@@ -424,10 +424,14 @@ fn apply_tun_override(
     } else {
         vec!["172.19.0.1/30".into()]
     };
+    #[cfg(target_os = "macos")]
+    let stack = calibox_tun::Stack::Smoltcp;
+    #[cfg(not(target_os = "macos"))]
+    let stack = calibox_tun::Stack::Mixed;
     cfg.proxy.tun = Some(calibox_config::Tun {
         inbound,
         options: calibox_tun::Config {
-            stack: calibox_tun::Stack::Mixed,
+            stack,
             addresses,
             auto_route: true,
             endpoint_independent_nat: true,
@@ -490,11 +494,6 @@ impl Runtime {
             "update sources of the core and the dashboard are fixed at startup"
         );
         upgrade::validate(&cfg.config.updates)?;
-        #[cfg(target_os = "macos")]
-        ensure!(
-            cfg.proxy.system_proxy.is_none(),
-            "unsupported system proxy platform"
-        );
         let inherited_tun_mode = self.vpn.is_some()
             || cfg
                 .proxy
@@ -556,6 +555,11 @@ impl Runtime {
             );
         }
         resolve_runtime_paths(&cfg)?;
+        #[cfg(target_os = "macos")]
+        if !check {
+            calibox_macos::set_recovery_dir(cfg.config.data_dir.as_deref());
+            calibox_macos::recover_stale_system_proxy(cfg.config.data_dir.as_deref());
+        }
         #[cfg(windows)]
         if !check {
             calibox_windows::set_recovery_dir(cfg.config.data_dir.as_deref());
@@ -1305,6 +1309,21 @@ fn build_tun_settings(
         }))
 }
 
+async fn run_system_proxy_guard(
+    guard: Box<dyn platform::SystemProxy>,
+    mut net_rx: tokio::sync::watch::Receiver<u64>,
+) -> Result<()> {
+    let _guard = guard;
+    let Some(refresh) = _guard.refresh_handle() else {
+        return std::future::pending::<Result<()>>().await;
+    };
+    while net_rx.changed().await.is_ok() {
+        let f = refresh.clone();
+        let _ = tokio::task::spawn_blocking(move || f()).await;
+    }
+    std::future::pending::<Result<()>>().await
+}
+
 #[async_trait::async_trait]
 impl reload::Generation for Services {
     async fn start_classified(&self, tasks: &mut reload::GenerationTasks) -> Result<()> {
@@ -1404,10 +1423,11 @@ impl reload::Generation for Services {
             None
         };
         if let Some(proxy_guard) = guard {
-            tasks.spawn_auxiliary("system-proxy-guard", async move {
-                let _guard = proxy_guard;
-                std::future::pending::<Result<()>>().await
-            });
+            let net_rx = calibox_transport::net::subscribe_network_changes();
+            tasks.spawn_auxiliary(
+                "system-proxy-guard",
+                run_system_proxy_guard(proxy_guard, net_rx),
+            );
         }
         let stats_engine = engine.clone();
         tasks.spawn_auxiliary("stats-loop", async move {
@@ -1987,5 +2007,55 @@ route:
         );
         assert!(!services.engine.is_startup_config_path("/nonexistent.yaml"));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn system_proxy_guard_refreshes_on_network_change_and_restores_on_drop() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        struct MockProxyGuard {
+            refreshes: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl platform::SystemProxy for MockProxyGuard {
+            fn refresh_handle(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+                let refreshes = self.refreshes.clone();
+                Some(Arc::new(move || {
+                    refreshes.fetch_add(1, Ordering::SeqCst);
+                }))
+            }
+        }
+
+        impl Drop for MockProxyGuard {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        let guard = Box::new(MockProxyGuard {
+            refreshes: refreshes.clone(),
+            dropped: dropped.clone(),
+        });
+
+        let mut tasks = reload::GenerationTasks::new();
+        tasks.spawn_auxiliary("system-proxy-guard", run_system_proxy_guard(guard, rx));
+
+        tx.send(1).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while refreshes.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("system proxy guard must refresh on network change");
+        assert_eq!(refreshes.load(Ordering::SeqCst), 1);
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        tasks.shutdown().await;
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }

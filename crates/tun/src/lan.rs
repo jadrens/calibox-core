@@ -39,6 +39,7 @@ pub(crate) fn networks(routes: &[Route], outbound: u32, excluded: &[IpNet]) -> V
 
 /// The interfaces that lead to the internet, each with the networks that `strict-route` leaves
 /// to them. `lan` tells whether the LAN stays out of the TUN.
+#[cfg(any(windows, test))]
 pub(crate) fn bypasses(
     routes: &[Route],
     ipv6: bool,

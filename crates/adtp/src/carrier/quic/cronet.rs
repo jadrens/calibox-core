@@ -28,6 +28,8 @@ const HELPER: &str = if cfg!(windows) {
 };
 const LIBRARY: &str = if cfg!(windows) {
     "libcronet.dll"
+} else if cfg!(target_os = "macos") {
+    "libcronet.dylib"
 } else {
     "libcronet.so"
 };

@@ -179,6 +179,7 @@ impl SpliceSession {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ProbeStep {
     Upgrade {
         conn: RealityClientConnection,
@@ -217,6 +218,7 @@ impl Outbound {
 
     /// Raw relay after a spliced TLS 1.3 ServerHello. The client's first
     /// records tell whether the splice produced a working session.
+    #[allow(clippy::too_many_arguments)]
     async fn spliced(
         &self,
         r: &RealityOutbound,
