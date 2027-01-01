@@ -1,8 +1,10 @@
 //! macOS desktop system proxy configuration via `/usr/sbin/networksetup`.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+#[cfg(target_os = "macos")]
+use std::ffi::CStr;
 use std::{
     collections::HashSet,
-    ffi::CStr,
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -159,6 +161,7 @@ fn parse_all_network_services(text: &str) -> Vec<NetworkService> {
     services
 }
 
+#[cfg(target_os = "macos")]
 fn active_bsd_interfaces() -> HashSet<String> {
     let mut out = HashSet::new();
     let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -226,6 +229,7 @@ fn active_services_with(
 }
 
 /// Discover active physical macOS network services via `networksetup`.
+#[cfg(target_os = "macos")]
 pub fn list_active_network_services() -> Result<Vec<NetworkService>> {
     active_services_with(&NetworksetupRunner, &active_bsd_interfaces())
 }
@@ -337,17 +341,67 @@ fn restore_snapshot(runner: &dyn Runner, snap: &ServiceSnapshot) -> Result<()> {
     Ok(())
 }
 
-fn restore_all(runner: &dyn Runner, snaps: &[ServiceSnapshot]) {
+fn save_proxy_backup(path: &Path, snaps: &[ServiceSnapshot]) -> Result<()> {
+    if snaps.is_empty() {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).context("remove macOS system proxy backup file"),
+        }
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let json = serde_json::to_vec(snaps)?;
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    fs::write(&tmp, json).context("write temporary macOS system proxy backup file")?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).context("commit macOS system proxy backup file");
+    }
+    Ok(())
+}
+
+fn restore_all(runner: &dyn Runner, snaps: &[ServiceSnapshot]) -> Vec<ServiceSnapshot> {
+    let mut remaining = Vec::new();
     for snap in snaps {
         if let Err(error) = restore_snapshot(runner, snap) {
             tracing::warn!(service = %snap.name, %error, "failed to restore macOS system proxy");
+            remaining.push(snap.clone());
         }
     }
+    remaining
 }
 
 /// Restore a previous system proxy snapshot if an earlier process crashed before `Guard::drop`.
 pub fn recover_stale_system_proxy(data_dir: Option<&Path>) {
     recover_stale_with(&NetworksetupRunner, data_dir);
+}
+
+fn recover_stale_file(runner: &dyn Runner, path: &Path) -> Result<Vec<ServiceSnapshot>> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).context("read macOS system proxy backup file"),
+    };
+    match serde_json::from_str::<Vec<ServiceSnapshot>>(&raw) {
+        Ok(snaps) => {
+            let remaining = restore_all(runner, &snaps);
+            let _ = save_proxy_backup(path, &remaining);
+            ensure!(
+                remaining.is_empty(),
+                "failed to restore stale macOS system proxy backup"
+            );
+            tracing::info!("recovered stale macOS system proxy from crash backup");
+            Ok(snaps)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "removing corrupted macOS system proxy backup file");
+            let _ = fs::remove_file(path);
+            Ok(Vec::new())
+        }
+    }
 }
 
 fn recover_stale_with(runner: &dyn Runner, data_dir: Option<&Path>) {
@@ -357,21 +411,7 @@ fn recover_stale_with(runner: &dyn Runner, data_dir: Option<&Path>) {
     let Some(dir) = data_dir else {
         return;
     };
-    let path = backup_path(dir);
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return;
-    };
-    match serde_json::from_str::<Vec<ServiceSnapshot>>(&raw) {
-        Ok(snaps) => {
-            restore_all(runner, &snaps);
-            let _ = fs::remove_file(&path);
-            tracing::info!("recovered stale macOS system proxy from crash backup");
-        }
-        Err(error) => {
-            tracing::warn!(%error, "removing corrupted macOS system proxy backup file");
-            let _ = fs::remove_file(&path);
-        }
-    }
+    let _ = recover_stale_file(runner, &backup_path(dir));
 }
 
 /// RAII guard restoring the previous macOS `networksetup` proxy settings on drop.
@@ -383,15 +423,16 @@ pub struct Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        restore_all(self.runner.as_ref(), &self.previous);
+        let remaining = restore_all(self.runner.as_ref(), &self.previous);
         if let Some(ref path) = self.backup_file {
-            let _ = fs::remove_file(path);
+            let _ = save_proxy_backup(path, &remaining);
         }
         ACTIVE.store(false, Ordering::Release);
     }
 }
 
 /// Enable the macOS system proxy for `address` via `networksetup` and restore it when dropped.
+#[cfg(target_os = "macos")]
 pub fn system_proxy(kind: &str, address: SocketAddr) -> Result<Guard> {
     let backup_file = recovery_dir().lock().clone().map(|d| backup_path(&d));
     enable_with(
@@ -424,19 +465,21 @@ fn enable_with(
         "system proxy already active"
     );
     let res = (|| -> Result<Guard> {
+        let recovered = match backup_file {
+            Some(ref path) => recover_stale_file(runner.as_ref(), path)?,
+            None => Vec::new(),
+        };
         let services = active_services_with(runner.as_ref(), active_devs)?;
         let mut previous = Vec::with_capacity(services.len());
         for svc in &services {
-            previous.push(snapshot_service(runner.as_ref(), &svc.name)?);
-        }
-        if let Some(ref path) = backup_file
-            && !path.exists()
-        {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
+            if let Some(orig) = recovered.iter().find(|s| s.name == svc.name) {
+                previous.push(orig.clone());
+            } else {
+                previous.push(snapshot_service(runner.as_ref(), &svc.name)?);
             }
-            let json = serde_json::to_vec(&previous)?;
-            fs::write(path, json).context("write macOS system proxy backup file")?;
+        }
+        if let Some(ref path) = backup_file {
+            save_proxy_backup(path, &previous)?;
         }
         let mut applied = Vec::new();
         for snap in &previous {
@@ -462,9 +505,9 @@ fn enable_with(
             })();
             if let Err(err) = step {
                 applied.push(snap.clone());
-                restore_all(runner.as_ref(), &applied);
+                let remaining = restore_all(runner.as_ref(), &applied);
                 if let Some(ref path) = backup_file {
-                    let _ = fs::remove_file(path);
+                    let _ = save_proxy_backup(path, &remaining);
                 }
                 return Err(err);
             }
@@ -486,6 +529,8 @@ fn enable_with(
 mod tests {
     use super::*;
     use std::{collections::HashMap, sync::Arc};
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[derive(Default)]
     struct MockRunner {
@@ -559,6 +604,7 @@ mod tests {
 
     #[test]
     fn enables_restores_and_recovers_stale_backup() {
+        let _serial = TEST_LOCK.lock();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut responses = HashMap::new();
         responses.insert("-listnetworkserviceorder".into(), sample_order().into());
@@ -672,6 +718,217 @@ mod tests {
             "Wi-Fi".into(),
             "example.local".into()
         ]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Clone)]
+    struct StatefulProxyRunner {
+        services: Arc<Mutex<HashMap<String, ServiceSnapshot>>>,
+        order: String,
+        fail_writes: Arc<AtomicBool>,
+    }
+
+    impl StatefulProxyRunner {
+        fn new(initial: Vec<ServiceSnapshot>, order: &str) -> Self {
+            let map = initial.into_iter().map(|s| (s.name.clone(), s)).collect();
+            Self {
+                services: Arc::new(Mutex::new(map)),
+                order: order.to_owned(),
+                fail_writes: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        fn fmt_state(s: &ProxyState) -> String {
+            format!(
+                "Enabled: {}\nServer: {}\nPort: {}\n",
+                if s.enabled { "Yes" } else { "No" },
+                s.server,
+                s.port
+            )
+        }
+    }
+
+    impl Runner for StatefulProxyRunner {
+        fn run(&self, args: &[&str]) -> Result<String> {
+            match args {
+                ["-listnetworkserviceorder"] => Ok(self.order.clone()),
+                ["-getwebproxy", svc] => {
+                    let map = self.services.lock();
+                    Ok(Self::fmt_state(&map[*svc].web))
+                }
+                ["-getsecurewebproxy", svc] => {
+                    let map = self.services.lock();
+                    Ok(Self::fmt_state(&map[*svc].secure_web))
+                }
+                ["-getsocksfirewallproxy", svc] => {
+                    let map = self.services.lock();
+                    Ok(Self::fmt_state(&map[*svc].socks))
+                }
+                ["-getproxybypassdomains", svc] => {
+                    let map = self.services.lock();
+                    let b = &map[*svc].bypass_domains;
+                    if b.is_empty() {
+                        Ok(format!("There aren't any Bypass Domains set on {svc}.\n"))
+                    } else {
+                        Ok(format!("{}\n", b.join("\n")))
+                    }
+                }
+                _ => {
+                    ensure!(
+                        !self.fail_writes.load(Ordering::Acquire),
+                        "Error: Command requires admin privileges."
+                    );
+                    let mut map = self.services.lock();
+                    match args {
+                        ["-setwebproxy", svc, host, port] => {
+                            let st = &mut map.get_mut(*svc).unwrap().web;
+                            st.server = (*host).to_owned();
+                            st.port = port.parse().unwrap();
+                            st.enabled = true;
+                        }
+                        ["-setwebproxystate", svc, on_off] => {
+                            map.get_mut(*svc).unwrap().web.enabled = *on_off == "on";
+                        }
+                        ["-setsecurewebproxy", svc, host, port] => {
+                            let st = &mut map.get_mut(*svc).unwrap().secure_web;
+                            st.server = (*host).to_owned();
+                            st.port = port.parse().unwrap();
+                            st.enabled = true;
+                        }
+                        ["-setsecurewebproxystate", svc, on_off] => {
+                            map.get_mut(*svc).unwrap().secure_web.enabled = *on_off == "on";
+                        }
+                        ["-setsocksfirewallproxy", svc, host, port] => {
+                            let st = &mut map.get_mut(*svc).unwrap().socks;
+                            st.server = (*host).to_owned();
+                            st.port = port.parse().unwrap();
+                            st.enabled = true;
+                        }
+                        ["-setsocksfirewallproxystate", svc, on_off] => {
+                            map.get_mut(*svc).unwrap().socks.enabled = *on_off == "on";
+                        }
+                        ["-setproxybypassdomains", svc, rest @ ..] => {
+                            let entry = map.get_mut(*svc).unwrap();
+                            if rest == ["Empty"] {
+                                entry.bypass_domains.clear();
+                            } else {
+                                entry.bypass_domains =
+                                    rest.iter().map(|s| (*s).to_owned()).collect();
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(String::new())
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn failed_restore_and_preexisting_backup_preserve_user_proxy() {
+        let _serial = TEST_LOCK.lock();
+        let dir =
+            std::env::temp_dir().join(format!("calibox-macos-proxy-backup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let backup = backup_path(&dir);
+
+        let user_orig = ServiceSnapshot {
+            name: "Wi-Fi".into(),
+            web: ProxyState {
+                enabled: false,
+                server: "corp.local".into(),
+                port: 3128,
+            },
+            secure_web: ProxyState::default(),
+            socks: ProxyState::default(),
+            bypass_domains: vec!["intra.local".into()],
+        };
+        let crashed_ours = ServiceSnapshot {
+            name: "Wi-Fi".into(),
+            web: ProxyState {
+                enabled: true,
+                server: "127.0.0.1".into(),
+                port: 7890,
+            },
+            secure_web: ProxyState {
+                enabled: true,
+                server: "127.0.0.1".into(),
+                port: 7890,
+            },
+            socks: ProxyState {
+                enabled: true,
+                server: "127.0.0.1".into(),
+                port: 7890,
+            },
+            bypass_domains: vec!["intra.local".into()],
+        };
+
+        // Simulate crash after Run 1: backup holds user_orig, OS holds crashed_ours.
+        fs::write(
+            &backup,
+            serde_json::to_vec(&vec![user_orig.clone()]).unwrap(),
+        )
+        .unwrap();
+        let runner = StatefulProxyRunner::new(vec![crashed_ours], sample_order());
+
+        // Run 2 starts unprivileged: networksetup writes fail with exit code 14.
+        runner.fail_writes.store(true, Ordering::Release);
+        recover_stale_with(&runner, Some(&dir));
+        assert!(
+            backup.exists(),
+            "failed stale recovery must not delete user's proxy backup"
+        );
+
+        // Run 3 starts privileged and calls enable_with directly while backup still exists.
+        runner.fail_writes.store(false, Ordering::Release);
+        let active_devs = HashSet::from(["en1".to_owned()]);
+        {
+            let _guard = enable_with(
+                Box::new(runner.clone()),
+                &active_devs,
+                "mixed",
+                "127.0.0.1:7891".parse().unwrap(),
+                Some(backup.clone()),
+            )
+            .unwrap();
+            let saved: Vec<ServiceSnapshot> =
+                serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+            assert_eq!(saved, vec![user_orig.clone()]);
+            assert_eq!(runner.services.lock()["Wi-Fi"].web.port, 7891);
+        }
+
+        // Clean drop must restore user_orig (disabled corp.local:3128 and disabled secure/socks),
+        // never leaving our proxy enabled.
+        let check_restored = |snap: &ServiceSnapshot| {
+            assert_eq!(snap.web, user_orig.web);
+            assert!(!snap.secure_web.enabled);
+            assert!(!snap.socks.enabled);
+            assert_eq!(snap.bypass_domains, user_orig.bypass_domains);
+        };
+        check_restored(&runner.services.lock()["Wi-Fi"]);
+        assert!(!backup.exists());
+
+        // Failed restore during Drop (e.g. reload contention) must also keep backup file.
+        {
+            let _guard = enable_with(
+                Box::new(runner.clone()),
+                &active_devs,
+                "http",
+                "127.0.0.1:7892".parse().unwrap(),
+                Some(backup.clone()),
+            )
+            .unwrap();
+            runner.fail_writes.store(true, Ordering::Release);
+        }
+        assert!(
+            backup.exists(),
+            "failed restore on drop must preserve backup for recovery"
+        );
+        runner.fail_writes.store(false, Ordering::Release);
+        recover_stale_with(&runner, Some(&dir));
+        check_restored(&runner.services.lock()["Wi-Fi"]);
+        assert!(!backup.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }
