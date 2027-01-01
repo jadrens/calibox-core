@@ -379,6 +379,16 @@ pub fn recover_stale_system_proxy(data_dir: Option<&Path>) {
     recover_stale_with(&NetworksetupRunner, data_dir);
 }
 
+/// Whether `networksetup -listnetworkserviceorder` knows the service, disabled or not.
+fn service_exists(order: &str, name: &str) -> bool {
+    order.lines().any(|line| {
+        line.trim()
+            .strip_prefix('(')
+            .and_then(|line| line.split_once(") "))
+            .is_some_and(|(_, listed)| listed == name)
+    })
+}
+
 fn recover_stale_file(runner: &dyn Runner, path: &Path) -> Result<Vec<ServiceSnapshot>> {
     let raw = match fs::read_to_string(path) {
         Ok(raw) => raw,
@@ -387,7 +397,14 @@ fn recover_stale_file(runner: &dyn Runner, path: &Path) -> Result<Vec<ServiceSna
     };
     match serde_json::from_str::<Vec<ServiceSnapshot>>(&raw) {
         Ok(snaps) => {
-            let remaining = restore_all(runner, &snaps);
+            let mut remaining = restore_all(runner, &snaps);
+            // A service that was deleted since then must not block the system proxy for good.
+            if !remaining.is_empty()
+                && let Ok(order) = runner.run(&["-listnetworkserviceorder"])
+                && !order.trim().is_empty()
+            {
+                remaining.retain(|snap| service_exists(&order, &snap.name));
+            }
             let _ = save_proxy_backup(path, &remaining);
             ensure!(
                 remaining.is_empty(),
@@ -1034,6 +1051,52 @@ mod tests {
         runner.fail_writes.store(false, Ordering::Release);
         recover_stale_with(&runner, Some(&dir));
         check_restored(&runner.services.lock()["Wi-Fi"]);
+        assert!(!backup.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_of_a_deleted_service_does_not_block_the_proxy() {
+        let _serial = TEST_LOCK.lock();
+        assert!(service_exists(sample_order(), "Thunderbolt Bridge"));
+        let dir =
+            std::env::temp_dir().join(format!("calibox-macos-proxy-gone-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let backup = backup_path(&dir);
+        let service = |name: &str| ServiceSnapshot {
+            name: name.into(),
+            web: ProxyState::default(),
+            secure_web: ProxyState::default(),
+            socks: ProxyState::default(),
+            bypass_domains: Vec::new(),
+        };
+        let saved = vec![service("USB Ethernet"), service("Wi-Fi")];
+        fs::write(&backup, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+        /// Like `networksetup`, it knows only the services that exist.
+        struct Strict(StatefulProxyRunner);
+        impl Runner for Strict {
+            fn run(&self, args: &[&str]) -> Result<String> {
+                ensure!(
+                    args.get(1) != Some(&"USB Ethernet"),
+                    "not a network service"
+                );
+                self.0.run(args)
+            }
+        }
+        let runner = StatefulProxyRunner::new(vec![service("Wi-Fi")], sample_order());
+        let guard = enable_with(
+            Box::new(Strict(runner.clone())),
+            &HashSet::from(["en1".to_owned()]),
+            "mixed",
+            "127.0.0.1:7890".parse().unwrap(),
+            Some(backup.clone()),
+        )
+        .unwrap();
+        assert!(runner.services.lock()["Wi-Fi"].web.enabled);
+        drop(guard);
+        assert!(!runner.services.lock()["Wi-Fi"].web.enabled);
         assert!(!backup.exists());
         let _ = fs::remove_dir_all(&dir);
     }
