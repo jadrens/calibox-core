@@ -204,6 +204,9 @@ impl ConnDriver {
             }
         };
         mux.set_stream_limits(p.local_max_streams, p.peer_caps.max_streams);
+        if p.target_sockets.max(p.peer_caps.target_sockets) > 1 {
+            mux.grow_windows_slowly();
+        }
         let (new_carrier_tx, new_carrier_rx) = mpsc::unbounded_channel();
         // A client that hops asks for one path more than it has sockets, so both ends know that
         // the 5-tuple of a path can change.

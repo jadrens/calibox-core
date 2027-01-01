@@ -169,7 +169,7 @@ The `ClientHello` has to leave room for data. Inside a `SYN` it therefore **uses
 
 **Receive windows.** A window limits how much the peer may send that nobody has read yet. `perf.conn-window` and `perf.stream-window` are where it starts. It grows for a fast reader, up to 32 MiB for a stream and 64 MiB for the connection. Presets that start small have lower limits.
 
-1. If the connection can grow to 64 MiB, the side that opens a stream offers a window of up to 16 MiB for it at once, and at least 32 MiB for the connection. A download over a long line does not have to wait for the window to grow. The other side offers the same after it has read some data, as most requests are small.
+1. If the connection can grow to 64 MiB, the side that opens a stream offers a window of up to 16 MiB for it at once, and at least 32 MiB for the connection. A download over a long line does not have to wait for the window to grow. The other side offers the same after it has read some data, as most requests are small. With `sockets` above 1, windows start small and grow step by step, because the sender first has to learn the rate of every route.
 2. Unread data counts against the window of the connection. A stream gets at most a part of what the others leave, so streams that nobody reads, such as paused videos, cannot use it up and stall the rest.
 3. Of a stream without new reads for 2 seconds, only data that has arrived and is unread counts. Idle streams take no share.
 
