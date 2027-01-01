@@ -133,6 +133,10 @@ impl Servers {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android", test)),
+        allow(dead_code)
+    )]
     Works,
     Blocked,
     /// It was not used, for example because there is no cookie yet.

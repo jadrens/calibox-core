@@ -424,10 +424,14 @@ fn apply_tun_override(
     } else {
         vec!["172.19.0.1/30".into()]
     };
+    #[cfg(target_os = "macos")]
+    let stack = calibox_tun::Stack::Smoltcp;
+    #[cfg(not(target_os = "macos"))]
+    let stack = calibox_tun::Stack::Mixed;
     cfg.proxy.tun = Some(calibox_config::Tun {
         inbound,
         options: calibox_tun::Config {
-            stack: calibox_tun::Stack::Mixed,
+            stack,
             addresses,
             auto_route: true,
             endpoint_independent_nat: true,
@@ -490,11 +494,6 @@ impl Runtime {
             "update sources of the core and the dashboard are fixed at startup"
         );
         upgrade::validate(&cfg.config.updates)?;
-        #[cfg(target_os = "macos")]
-        ensure!(
-            cfg.proxy.system_proxy.is_none(),
-            "unsupported system proxy platform"
-        );
         let inherited_tun_mode = self.vpn.is_some()
             || cfg
                 .proxy
@@ -556,6 +555,11 @@ impl Runtime {
             );
         }
         resolve_runtime_paths(&cfg)?;
+        #[cfg(target_os = "macos")]
+        if !check {
+            calibox_macos::set_recovery_dir(cfg.config.data_dir.as_deref());
+            calibox_macos::recover_stale_system_proxy(cfg.config.data_dir.as_deref());
+        }
         #[cfg(windows)]
         if !check {
             calibox_windows::set_recovery_dir(cfg.config.data_dir.as_deref());

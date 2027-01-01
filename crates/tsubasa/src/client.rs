@@ -1682,6 +1682,7 @@ impl Outbound {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_client_outcome(
     outcome: crate::link::OpenOutcome<'_>,
     recv_link: &Arc<Link>,

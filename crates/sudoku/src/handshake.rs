@@ -223,6 +223,7 @@ pub struct ServerHelloVerifier {
 }
 
 impl ServerHelloVerifier {
+    #[allow(clippy::type_complexity)]
     pub fn feed(&mut self, src: &[u8]) -> Result<(usize, Option<([u8; 32], [u8; 32])>)> {
         let mut total_used = 0usize;
         if self.header_got < self.header.len() {
@@ -601,6 +602,7 @@ impl ServerHandshake {
         )
     }
 
+    #[allow(clippy::type_complexity)]
     fn verify_client_header<'a>(
         &'a self,
         header: &[u8; 42],

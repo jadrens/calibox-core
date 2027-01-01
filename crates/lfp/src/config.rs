@@ -37,12 +37,14 @@ pub(crate) struct User {
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct InboundConfig {
     pub(crate) users: Vec<User>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) transport: ServerTransport,
     /// The networks that tunnels get their addresses from. The internet never sees them.
     #[serde(default = "default_pool")]
     pub(crate) pool: Vec<IpNet>,
     /// Whether clients may reach the networks behind the server.
     #[serde(default)]
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) allow_private: bool,
     /// How many bytes the system may hold back. The rest waits in our queue, where flows take turns
     /// and old packets are dropped.

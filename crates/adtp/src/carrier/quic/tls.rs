@@ -122,7 +122,7 @@ fn mlkem768_ciphertext(rng: &mut impl RngCore, out: &mut Vec<u8>) {
         for _ in 0..count {
             let x = u32::from(rng.gen_range(0..MLKEM_Q));
             let q = u32::from(MLKEM_Q);
-            acc |= (((x << bits) + q / 2) / q & ((1 << bits) - 1)) << filled;
+            acc |= ((((x << bits) + q / 2) / q) & ((1 << bits) - 1)) << filled;
             filled += bits;
             while filled >= 8 {
                 out.push(acc as u8);

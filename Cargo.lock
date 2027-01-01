@@ -606,6 +606,7 @@ dependencies = [
  "calibox-inbound",
  "calibox-kernel-module",
  "calibox-linux",
+ "calibox-macos",
  "calibox-mitm",
  "calibox-outbound",
  "calibox-qos",
@@ -931,6 +932,20 @@ dependencies = [
  "anyhow",
  "calibox-transport",
  "libc",
+]
+
+[[package]]
+name = "calibox-macos"
+version = "0.1.5"
+dependencies = [
+ "anyhow",
+ "cc",
+ "libc",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tracing",
 ]
 
 [[package]]
@@ -1329,6 +1344,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "calibox-macos",
  "calibox-transport",
  "calibox-windows",
  "etherparse",

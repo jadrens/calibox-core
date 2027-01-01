@@ -145,6 +145,7 @@ struct Routed {
 
 /// Goes through the rules and looks up what they need on the way. `known` was looked up before.
 /// Without a `detection`, no more data is read. `protocol` is whether it can find the protocol.
+#[allow(clippy::too_many_arguments)]
 async fn route(
     router: &Router,
     dns: &Resolver,
@@ -884,6 +885,7 @@ impl Dispatcher {
         }
     }
 
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     pub(crate) fn record_tcp_dial_result(
         &self,
         leaf: &str,

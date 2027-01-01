@@ -112,7 +112,7 @@ calibox-core convert -o config.yaml clash.yaml
 
 没有现成的配置时，按[部署 DirTLS](https://jadrens.github.io/calibox-core/zh/docs/guide/dirtls/) 搭建服务端和客户端，或先看[怎样选择方案](https://jadrens.github.io/calibox-core/zh/docs/guide/choose/)。
 
-各协议的写法见[配置参考](https://jadrens.github.io/calibox-core/zh/docs/config/overview/)，包含全部配置项的参考示例见 [`linux.yaml`](examples/linux.yaml)，Windows 桌面客户端示例见 [`windows.yaml`](examples/windows.yaml)。
+各协议的写法见[配置参考](https://jadrens.github.io/calibox-core/zh/docs/config/overview/)，包含全部配置项的参考示例见 [`linux.yaml`](examples/linux.yaml)，macOS 桌面客户端示例见 [`macos.yaml`](examples/macos.yaml)，Windows 桌面客户端示例见 [`windows.yaml`](examples/windows.yaml)。
 
 ### 4. 打开面板
 

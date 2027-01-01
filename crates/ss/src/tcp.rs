@@ -927,6 +927,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HeaderBufferingStream<S> {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum SsListener {
     Tcp(TcpListener),
     Adtp(calibox_adtp::Listener),

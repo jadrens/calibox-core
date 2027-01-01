@@ -1,17 +1,12 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use calibox_inbound::Listener;
 use calibox_transport::{CancellationToken, Flow, Handler, Stream, TcpSession};
 use serde_json::json;
-use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::sync::{Arc, Mutex};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy, duplex, split},
-    net::{TcpStream, UdpSocket},
-    time::timeout,
+    net::TcpStream,
 };
 
 #[derive(Default)]
@@ -188,6 +183,10 @@ async fn listener_serves_mixed_http_and_socks5() -> Result<()> {
 #[tokio::test]
 #[ignore = "run inside isolated netns with CAP_NET_ADMIN"]
 async fn tproxy_tcp_and_udp_in_isolated_netns() -> Result<()> {
+    use anyhow::Context as _;
+    use std::{net::SocketAddr, time::Duration};
+    use tokio::{net::UdpSocket, time::timeout};
+
     let tproxy_addr: SocketAddr = "127.0.0.1:17899".parse()?;
     let cfg: calibox_config::Inbound = serde_json::from_value(json!({
         "name": "tp-in",

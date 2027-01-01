@@ -776,18 +776,18 @@ pub(crate) fn apply_unprivileged_policy(
                 mutated = true;
                 let rewrote_look = inbound.node.tsubasa_look() == Some("tls");
                 inbound.node.set_tsubasa_transport_udp();
-                if caps.net_bind_service || inbound.listen.port() >= 1024 {
-                    if occupied_ports.try_reserve_inbound(&inbound)?.is_err() {
-                        match on_conflict {
-                            PortConflictPolicy::Error => {
-                                bail!(
-                                    "degraded inbound '{}' listen {} conflicts with another listener",
-                                    inbound.node.name,
-                                    inbound.listen
-                                );
-                            }
-                            PortConflictPolicy::Skip => continue,
+                if (caps.net_bind_service || inbound.listen.port() >= 1024)
+                    && occupied_ports.try_reserve_inbound(&inbound)?.is_err()
+                {
+                    match on_conflict {
+                        PortConflictPolicy::Error => {
+                            bail!(
+                                "degraded inbound '{}' listen {} conflicts with another listener",
+                                inbound.node.name,
+                                inbound.listen
+                            );
                         }
+                        PortConflictPolicy::Skip => continue,
                     }
                 }
                 let look_note = if rewrote_look {
@@ -1583,7 +1583,12 @@ outbounds:
 route: ['MATCH,node-mimic']
 "#,
         );
-        let err = apply_unprivileged_policy(&mut cfg, &Capabilities::unprivileged(false))
+        let linux_unpriv = Capabilities {
+            linux_kernel_ebpf: true,
+            linux_ftcp_tun: true,
+            ..Capabilities::unprivileged(false)
+        };
+        let err = apply_unprivileged_policy(&mut cfg, &linux_unpriv)
             .unwrap_err()
             .to_string();
         assert!(
@@ -1591,6 +1596,14 @@ route: ['MATCH,node-mimic']
             "{err}"
         );
         assert!(err.contains("on-unprivileged"));
+
+        let host_err = apply_unprivileged_policy(&mut cfg, &Capabilities::unprivileged(false))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            host_err.contains("adtp-ftcp") && host_err.contains("on-unprivileged"),
+            "{host_err}"
+        );
 
         // Full caps passes with zero warnings.
         assert!(
@@ -2138,8 +2151,10 @@ route: ['MATCH,DIRECT']
 
         // Wrong TUN options are reported even if TUN would be left out.
         for (options, valid) in [
-            ("stack: mixed", true),
+            ("stack: smoltcp", true),
+            ("stack: mixed", !cfg!(target_os = "macos")),
             ("stack: mixed, addresses: []", false),
+            ("auto-route: true, addresses: []", false),
         ] {
             let mut cfg = parse_cfg(&format!(
                 r#"
@@ -3043,6 +3058,193 @@ route: ['MATCH,DIRECT']
                     "{warns_ss:?}"
                 );
                 calibox_inbound::Listener::new(&cfg_ss.inbounds[0]).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn unix_non_linux_caps_reject_or_degrade_unsupported_features() {
+        let caps = Capabilities::from_unix_euid(1000, true, false);
+
+        // tproxy errors by default and skips under on-unprivileged.
+        let tproxy_yaml = r#"
+inbounds:
+  - name: local-socks
+    type: socks5
+    listen: 127.0.0.1:11080
+  - name: tp-in
+    type: tproxy
+    listen: 127.0.0.1:17899
+route: ['MATCH,DIRECT']
+"#;
+        let err = apply_unprivileged_policy(&mut parse_cfg(tproxy_yaml), &caps)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tproxy"), "{err}");
+
+        let mut tp_skip = parse_cfg(&format!(
+            "config: {{ on-unprivileged: {{ tproxy: skip }} }}\n{tproxy_yaml}"
+        ));
+        let warns = apply_unprivileged_policy(&mut tp_skip, &caps).unwrap();
+        assert_eq!(tp_skip.inbounds.len(), 1);
+        assert!(warns.iter().any(|w| w.code == "priv.tproxy.skip"));
+
+        // adtp-ftcp errors by default and degrades to adtp-udp.
+        let psk = "1111111111111111111111111111111111111111111=";
+        let ftcp_yaml = format!(
+            r#"
+inbounds:
+  - name: local-socks
+    type: socks5
+    listen: 127.0.0.1:11080
+outbounds:
+  - name: ftcp-out
+    type: vless
+    server: 198.51.100.1
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+    transport:
+      type: adtp-ftcp
+      config:
+        cipher: auto
+        psks: ['{psk}']
+route: ['MATCH,ftcp-out']
+"#
+        );
+        let err = apply_unprivileged_policy(&mut parse_cfg(&ftcp_yaml), &caps)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only supported on Linux"), "{err}");
+
+        let mut ftcp_fb = parse_cfg(&format!(
+            "config: {{ on-unprivileged: {{ adtp-ftcp: fallback-udp }} }}\n{ftcp_yaml}"
+        ));
+        let warns = apply_unprivileged_policy(&mut ftcp_fb, &caps).unwrap();
+        assert_eq!(ftcp_fb.outbounds[0].transport_type(), Some("adtp-udp"));
+        assert!(
+            warns
+                .iter()
+                .any(|w| w.code == "priv.adtp_ftcp.fallback_udp")
+        );
+
+        // Explicit tcp-congestion errors under tcp-cc: error and clears under kernel-default.
+        let cc_yaml = r#"
+config:
+  on-unprivileged:
+    tcp-cc: error
+inbounds:
+  - name: local-socks
+    type: socks5
+    listen: 127.0.0.1:11080
+outbounds:
+  - name: ss-cc
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: secret
+    tcp-congestion:
+      algorithm: bbr
+route: ['MATCH,ss-cc']
+"#;
+        let err = apply_unprivileged_policy(&mut parse_cfg(cc_yaml), &caps)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("tcp-congestion"), "{err}");
+
+        let mut cc_fb = parse_cfg(&cc_yaml.replace("tcp-cc: error", "tcp-cc: kernel-default"));
+        let warns = apply_unprivileged_policy(&mut cc_fb, &caps).unwrap();
+        assert!(!cc_fb.outbounds[0].has_tcp_congestion());
+        assert!(warns.iter().any(|w| w.code == "priv.tcp_cc.kernel_default"));
+
+        // tsubasa auto pins to udp (rewriting look: tls -> quic), faketcp errors/degrades.
+        #[cfg(feature = "tsubasa")]
+        {
+            let ts_key = "1111111111111111111111111111111111111111111=";
+            let ts_out_auto = format!(
+                r#"
+inbounds:
+  - name: local-socks
+    type: socks5
+    listen: 127.0.0.1:11080
+outbounds:
+  - name: ts-auto
+    type: tsubasa
+    server: 198.51.100.1
+    port: 443
+    psk: '{ts_key}'
+    transport: auto
+route: ['MATCH,ts-auto']
+"#
+            );
+            let mut cfg_auto = parse_cfg(&ts_out_auto);
+            let warns = apply_unprivileged_policy(&mut cfg_auto, &caps).unwrap();
+            assert_eq!(
+                cfg_auto.outbounds[0].tsubasa_transport().unwrap(),
+                Some("udp")
+            );
+            assert!(
+                warns
+                    .iter()
+                    .any(|w| w.code == "priv.tsubasa_faketcp.auto_udp")
+            );
+
+            let ts_out_ftcp = format!(
+                r#"
+inbounds:
+  - name: local-socks
+    type: socks5
+    listen: 127.0.0.1:11080
+outbounds:
+  - name: ts-ftcp
+    type: tsubasa
+    server: 198.51.100.1
+    port: 443
+    psk: '{ts_key}'
+    transport: faketcp
+    look: tls
+route: ['MATCH,ts-ftcp']
+"#
+            );
+            let err = apply_unprivileged_policy(&mut parse_cfg(&ts_out_ftcp), &caps)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("only supported on Linux"), "{err}");
+
+            let mut cfg_fb = parse_cfg(&format!(
+                "config: {{ on-unprivileged: {{ adtp-ftcp: fallback-udp }} }}\n{ts_out_ftcp}"
+            ));
+            let warns = apply_unprivileged_policy(&mut cfg_fb, &caps).unwrap();
+            assert_eq!(
+                cfg_fb.outbounds[0].tsubasa_transport().unwrap(),
+                Some("udp")
+            );
+            assert_eq!(cfg_fb.outbounds[0].tsubasa_look(), Some("quic"));
+            assert!(
+                warns
+                    .iter()
+                    .any(|w| w.code == "priv.tsubasa_faketcp.fallback_udp")
+            );
+
+            for transport in ["faketcp", "auto"] {
+                let ts_in = format!(
+                    r#"
+inbounds:
+  - name: ts-in
+    type: tsubasa
+    listen: 127.0.0.1:28445
+    psk: '{ts_key}'
+    transport: {transport}
+route: ['MATCH,DIRECT']
+"#
+                );
+                let err = apply_unprivileged_policy(&mut parse_cfg(&ts_in), &caps)
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    err.contains("only supported on Linux"),
+                    "{transport}: {err}"
+                );
             }
         }
     }

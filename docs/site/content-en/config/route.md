@@ -189,7 +189,7 @@ calibox loads the eBPF program by itself when a lookup is needed. The slower way
 - the socket was opened before the program was loaded;
 - calibox runs in a container with its own PID namespace.
 
-Android asks the system instead and does not use eBPF. Sockets on Windows have no UID, GID or mark, so `UID`, `GID` and `FWMARK` rules never match there, and finding processes of other users needs administrator rights. On macOS, neither lookup is available, so `PROCESS-*` rules never match either.
+Android asks the system instead and does not use eBPF. Sockets on Windows have no UID, GID or mark, so `UID`, `GID` and `FWMARK` rules never match there, and finding processes of other users needs administrator rights. On macOS, `libproc` resolves `UID`, `GID`, `PROCESS-NAME` and `PROCESS-PATH` (own processes without root, all processes as `root`); sockets have no firewall mark, so `FWMARK` rules never match there.
 
 ### Caching
 

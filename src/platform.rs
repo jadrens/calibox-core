@@ -2,9 +2,16 @@
 use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use calibox_linux::SocketOwner;
+#[cfg(target_os = "macos")]
+use calibox_macos::SocketOwner;
 #[cfg(windows)]
 use calibox_windows::SocketOwner;
-#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+)))]
 pub struct SocketOwner {
     pub uid: u32,
     pub name: Option<String>,
@@ -232,16 +239,26 @@ impl Platform for Native {
 
     fn owner(
         &self,
-        _: SocketAddr,
-        _: Option<SocketAddr>,
-        _: &str,
-        _: Inspect,
+        source: SocketAddr,
+        target: Option<SocketAddr>,
+        network: &str,
+        inspect: Inspect,
     ) -> Option<SocketOwner> {
-        None
+        calibox_macos::socket_owner(source, target, network, inspect != Inspect::Nothing)
     }
 
-    fn system_proxy(&self, _: &str, _: SocketAddr) -> Result<Box<dyn Send>> {
-        anyhow::bail!("system proxy is unavailable on this platform")
+    fn owner_quick(
+        &self,
+        source: SocketAddr,
+        target: Option<SocketAddr>,
+        network: &str,
+        inspect: Inspect,
+    ) -> Option<SocketOwner> {
+        calibox_macos::socket_owner_quick(source, target, network, inspect != Inspect::Nothing)
+    }
+
+    fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>> {
+        Ok(Box::new(calibox_macos::system_proxy(kind, address)?))
     }
 }
 

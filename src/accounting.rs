@@ -126,6 +126,7 @@ pub struct Account {
     unlimited_ops: AtomicPtr<AccountUnlimitedOps>,
 }
 
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
 struct MeteredOutbound {
     account: Arc<Account>,
     inner: Arc<dyn Handler>,
@@ -329,6 +330,7 @@ impl Account {
 
     /// An outbound whose TCP connections count. Its shortcuts in the kernel are not forwarded, so
     /// a quota sees all data.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
     pub fn outbound(self: &Arc<Self>, inner: Arc<dyn Handler>) -> Arc<dyn Handler> {
         Arc::new(MeteredOutbound {
             account: self.clone(),

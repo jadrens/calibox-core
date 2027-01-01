@@ -16,6 +16,9 @@ use crate::{
     Rule,
 };
 
+/// Finds the first rule that matches a name and one address of its answer.
+pub type DnsMatcher = Arc<dyn Fn(&str, Option<IpAddr>) -> Option<usize> + Send + Sync>;
+
 /// Compile rules such as `GEOSITE,cn` or `AND,((DOMAIN-SUFFIX,example.com),(DST-GEOIP,CN))`.
 ///
 /// The result gives the index of the first rule that matches a queried name and, unless
@@ -27,7 +30,7 @@ pub fn dns_matcher(
     data_dir: &Path,
     domain_only: bool,
     perf: RoutePerf,
-) -> Result<Arc<dyn Fn(&str, Option<IpAddr>) -> Option<usize> + Send + Sync>> {
+) -> Result<DnsMatcher> {
     let mut parser = Parser::new(data_dir, dns_perf(perf));
     let rules = rules
         .iter()

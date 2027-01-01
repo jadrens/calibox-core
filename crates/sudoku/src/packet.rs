@@ -136,7 +136,7 @@ impl Packets {
         let mut tx = self.tx.lock();
         let TxState { enc, id, plain } = &mut *tx;
         let mut out = Vec::new();
-        if 1 + msg.len() <= self.room {
+        if msg.len() < self.room {
             plain.clear();
             plain.push(0);
             plain.extend_from_slice(msg);
@@ -172,7 +172,7 @@ impl Packets {
     }
 
     pub fn decode(&self, pkt: &[u8]) -> Option<Vec<u8>> {
-        if pkt.is_empty() || pkt.len() % 5 != 0 || pkt.len() > 65_535 {
+        if pkt.is_empty() || !pkt.len().is_multiple_of(5) || pkt.len() > 65_535 {
             return None;
         }
         let mut rx = self.rx.lock();

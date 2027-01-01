@@ -413,10 +413,10 @@ fn split_host_port(s: &str) -> std::result::Result<(String, u16), String> {
 
 pub fn strip_host_port(host: &str) -> &str {
     let trimmed = host.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some((h, _)) = rest.split_once(']') {
-            return h;
-        }
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((h, _)) = rest.split_once(']')
+    {
+        return h;
     }
     if let Some((h, p)) = trimmed.rsplit_once(':')
         && !h.contains(':')

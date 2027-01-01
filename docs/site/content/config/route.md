@@ -189,7 +189,7 @@ UDP 没有表示会话开始或结束的信号，因此以下两种情况无法�
 - 套接字在程序加载之前已经打开；
 - calibox 运行在有独立 PID 命名空间的容器中．
 
-Android 改为询问系统，不使用 eBPF．Windows 的套接字没有 UID、GID 和标记，因此 `UID`、`GID` 和 `FWMARK` 规则永远不会命中；查找其他用户的进程需要管理员权限．macOS 不支持这两种查找，`PROCESS-*` 规则也不会命中．
+Android 改为询问系统，不使用 eBPF．Windows 的套接字没有 UID、GID 和标记，因此 `UID`、`GID` 和 `FWMARK` 规则永远不会命中；查找其他用户的进程需要管理员权限．macOS 通过 `libproc` 查询 `UID`、`GID`、`PROCESS-NAME` 和 `PROCESS-PATH`（普通用户可查自身进程，root 可查所有进程）；套接字没有防火墙标记，`FWMARK` 规则不会命中．
 
 ### 缓存
 

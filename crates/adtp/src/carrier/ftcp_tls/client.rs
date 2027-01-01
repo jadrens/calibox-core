@@ -878,10 +878,10 @@ impl FtcpTlsClientCarrier {
         };
 
         let mut sent = 0usize;
-        if !segs.is_empty() {
-            if let Ok(n) = self.inner.try_send(&outbound(&segs)) {
-                sent = n;
-            }
+        if !segs.is_empty()
+            && let Ok(n) = self.inner.try_send(&outbound(&segs))
+        {
+            sent = n;
         }
         let remaining: Vec<(Header, u16, Vec<u8>)> = segs.into_iter().skip(sent).collect();
 

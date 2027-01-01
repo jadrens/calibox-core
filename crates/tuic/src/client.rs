@@ -68,11 +68,7 @@ impl AsyncWrite for QuicStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        match Pin::new(&mut self.send).poll_shutdown(cx) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
-            Poll::Ready(Err(err)) => Poll::Ready(Err(io::Error::from(err))),
-            Poll::Pending => Poll::Pending,
-        }
+        Pin::new(&mut self.send).poll_shutdown(cx)
     }
 }
 

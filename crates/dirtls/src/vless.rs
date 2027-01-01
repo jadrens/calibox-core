@@ -972,6 +972,7 @@ impl MuxReader {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum MuxWriter {
     Vision(Writer<WriteHalf<VlessStream>>),
     Raw(WriteHalf<VlessStream>),
