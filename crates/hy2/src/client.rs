@@ -91,6 +91,7 @@ impl Drop for Outbound {
 pub(crate) struct Session {
     pub(crate) conn: Connection,
     pub(crate) state: watch::Receiver<State>,
+    pub(crate) early: Arc<early::Early>,
     consecutive_failures: AtomicU32,
 }
 
@@ -467,6 +468,7 @@ impl DialConfig {
 
     async fn establish(&self) -> Result<Arc<Session>> {
         let (conn, early) = self.dial().await?;
+        let streams = Arc::new(early::Early::default());
         let state = if let Some(accepted) = early {
             // The request is queued before any stream of user data, in the
             // order the server reads them.
@@ -477,6 +479,7 @@ impl DialConfig {
                 accepted,
                 pending,
                 tx,
+                streams.clone(),
                 (self.password.clone(), self.brutal, self.tuning, self.udp),
             ));
             state
@@ -490,6 +493,7 @@ impl DialConfig {
         Ok(Arc::new(Session {
             conn,
             state,
+            early: streams,
             consecutive_failures: AtomicU32::new(0),
         }))
     }
@@ -502,6 +506,7 @@ async fn confirm(
     accepted: quinn::ZeroRttAccepted,
     pending: auth::Pending,
     state: watch::Sender<State>,
+    early: Arc<early::Early>,
     (password, brutal, tuning, want_udp): (
         HeaderValue,
         Option<crate::brutal::Policy>,
@@ -516,7 +521,7 @@ async fn confirm(
             let (sender, udp) = pending.finish(&conn).await?;
             return Ok((sender, None, udp, true));
         }
-        state.send_replace(State::Rejected);
+        early.refused(&state).await;
         let (sender, udp) = auth::client(&conn, password, brutal).await?;
         Ok::<_, anyhow::Error>((sender, Some(pending), udp, false))
     })
