@@ -216,6 +216,9 @@ config:                                         # Global core runtime parameters
   #   geosite:                                  # [optional] GeoSite database update source
   #     url: 'https://updates.example.org/GeoSite.dat' # GeoSite.dat download URL
   #     interval: 12h                           # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, 0 = never, default 24h)
+  #   geoapp:                                   # [optional] App database update source (for GEOAPP rules, written to data-dir/geoapp.dat)
+  #     url: 'https://updates.example.org/geoapp.dat'
+  #     interval: 7d
   #   asn:                                      # [optional] ASN database update source (for IP-ASN rules; an uncompressed .mmdb, written to data-dir/ASN.mmdb)
   #     url: 'https://updates.example.org/ASN.mmdb' # ASN.mmdb download URL
   #     interval: 7d                            # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, 0 = never, default 24h)
@@ -1347,6 +1350,7 @@ route:                                          # Route rule list (first match f
   # - 'PROCESS-PATH,/usr/bin/firefox,default'   # [optional] Local process executable absolute path match [cross-UID under hidepid requires root]
   # - 'PROCESS-NAME-REGEX,^(firefox|chromium)$,default' # [optional] Local process name regex match [cross-UID under hidepid requires root]
   # - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default' # [optional] Local process path regex match [cross-UID under hidepid requires root]
+  # - 'GEOAPP,telegram,default'               # [optional] App or category match (needs geoapp.dat in data-dir; supports @attr and prefix !)
   # - 'IN-NAME,local-http/local-socks,default'  # [optional] Inbound name match (/-separated list of inbound names)
   # - 'IN-PORT,1080/2000-2010,default'          # [optional] Inbound port match
   # - 'IN-INTERFACE,br-lan/eth0,default'        # [optional] Match on the network interface on which the connection arrived

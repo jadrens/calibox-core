@@ -56,6 +56,7 @@ fn main() -> anyhow::Result<()> {
 | 子规则 | `SUB-RULE,(IN-USER,alice),rules/alice.yaml`。文件中为完整规则，全部未命中时继续向下匹配 |
 | 套接字 UID | `UID,1000/2000-2005,web`。十进制 `u32`，闭区间，斜杠分隔。Android 使用包含用户编号的完整 UID |
 | 进程 | `PROCESS-NAME`、`PROCESS-PATH`、`PROCESS-NAME-REGEX`、`PROCESS-PATH-REGEX`，例如 `PROCESS-NAME,firefox,web` |
+| 应用 | `GEOAPP,telegram,web`，取自 `geoapp.dat`。按进程名、包名或 macOS 应用名（`.app`）识别 |
 | 入站与协议 | `IN-NAME,mixed/tun,local`、`IN-USER,alice/bob,vip`（匹配 `users[].name` 或 HTTP/HTTPS/SOCKS5/Mixed 内联 `username`）、`IN-USER-ID,7/beta,vip`（匹配 `users[].id`）均按精确匹配，斜杠分隔；`NETWORK,UDP,datagram` |
 | 端口 | `SRC-PORT,1000-2000,lab`、`DST-PORT,80/443/8000-8100,web`，范围包含两端 |
 | 地理数据 | `DST-GEOIP,CN,local,no-resolve`、`SRC-GEOIP,LAN,local`、`GEOSITE,video@cn,web` |

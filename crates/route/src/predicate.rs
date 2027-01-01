@@ -9,6 +9,7 @@ use calibox_sniffer::ProtocolSet;
 use ipnet::IpNet;
 use regex::Regex;
 
+use crate::app::AppSet;
 use crate::domain_set::{DomainSet, Labels};
 use crate::geo::{Asn, GeoIp, Lazy, Load};
 use crate::ruleset::RuleSet;
@@ -171,6 +172,8 @@ pub(crate) enum Predicate {
         path: bool,
         pattern: Pattern,
     },
+    /// The flag inverts it.
+    App(Arc<AppSet>, bool),
     All(Vec<Self>),
     Any(Vec<Self>),
     Not(Box<Self>),
@@ -404,6 +407,17 @@ impl Predicate {
                     })
                 })
             }
+            Self::App(set, invert) => {
+                let process = OwnerLookup {
+                    process: true,
+                    ..Default::default()
+                };
+                MatchOutcome::of_owner(process.without(flow.known), || {
+                    // An unknown program is not one of the others either.
+                    let known = flow.owner.name.is_some() || flow.owner.path.is_some();
+                    known && set.has(flow.owner) != *invert
+                })
+            }
             Self::All(rules) => {
                 let mut missing = Need::default();
                 for rule in rules {
@@ -467,6 +481,7 @@ impl Predicate {
             | Self::InboundUserId(_)
             | Self::Uid(_)
             | Self::Network(_)
+            | Self::App(..)
             | Self::Process { .. } => None,
             Self::All(rules) => decide(rules.iter().map(|rule| rule.known(flow)), false),
             Self::Any(rules) => decide(rules.iter().map(|rule| rule.known(flow)), true),

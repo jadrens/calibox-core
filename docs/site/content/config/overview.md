@@ -218,6 +218,9 @@ config:                                         # 内核全局运行参数
   #   geosite:                                  # [可选] GeoSite 数据库更新源
   #     url: 'https://updates.example.org/GeoSite.dat' # GeoSite.dat 下载 URL
   #     interval: 12h                           # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，0 为从不自动更新，默认 24h）
+  #   geoapp:                                   # [可选] 应用数据库更新源（供 GEOAPP 规则使用，写入 data-dir/geoapp.dat）
+  #     url: 'https://updates.example.org/geoapp.dat'
+  #     interval: 7d
   #   asn:                                      # [可选] ASN 数据库更新源（供 IP-ASN 规则使用；未压缩的 .mmdb，写入 data-dir/ASN.mmdb）
   #     url: 'https://updates.example.org/ASN.mmdb' # ASN.mmdb 下载 URL
   #     interval: 7d                            # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，0 为从不自动更新，默认 24h）
@@ -1349,6 +1352,7 @@ route:                                          # 路由规则列表（从上到
   # - 'PROCESS-PATH,/usr/bin/firefox,default'   # [可选] 本地进程可执行文件绝对路径匹配 [hidepid 下跨 UID 需 root]
   # - 'PROCESS-NAME-REGEX,^(firefox|chromium)$,default' # [可选] 本地进程名正则匹配 [hidepid 下跨 UID 需 root]
   # - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default' # [可选] 本地进程路径正则匹配 [hidepid 下跨 UID 需 root]
+  # - 'GEOAPP,telegram,default'               # [可选] 应用或分类匹配（data-dir 中需要 geoapp.dat；支持 @attr 与 ! 取反）
   # - 'IN-NAME,local-http/local-socks,default'  # [可选] 入站名称匹配（/ 分隔多个入站名）
   # - 'IN-PORT,1080/2000-2010,default'          # [可选] 入站端口匹配
   # - 'IN-INTERFACE,br-lan/eth0,default'        # [可选] 连接进入的网卡匹配

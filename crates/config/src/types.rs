@@ -65,6 +65,7 @@ pub struct Updates {
     pub core: Option<Artifact>,
     pub geoip: Option<Artifact>,
     pub geosite: Option<Artifact>,
+    pub geoapp: Option<Artifact>,
     pub asn: Option<Artifact>,
     pub ui: Option<Artifact>,
 }
@@ -76,6 +77,7 @@ impl Updates {
             ("core", &self.core),
             ("geoip", &self.geoip),
             ("geosite", &self.geosite),
+            ("geoapp", &self.geoapp),
             ("asn", &self.asn),
             ("ui", &self.ui),
         ]

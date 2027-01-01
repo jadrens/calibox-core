@@ -74,14 +74,15 @@ pub(crate) trait Upgrade {
 }
 
 /// The databases for rules: update name, file in the data directory, and format.
-const GEO_FILES: [(&str, &str, GeoFileKind); 3] = [
+const GEO_FILES: [(&str, &str, GeoFileKind); 4] = [
     ("geoip", "geoip.dat", GeoFileKind::Ip),
     ("geosite", "geosite.dat", GeoFileKind::Site),
+    ("geoapp", "geoapp.dat", GeoFileKind::App),
     ("asn", "ASN.mmdb", GeoFileKind::Asn),
 ];
 
 /// The second address is for networks that block the first one.
-const DEFAULT_GEO_URLS: [(&str, [&str; 2]); 3] = [
+const DEFAULT_GEO_URLS: [(&str, [&str; 2]); 4] = [
     (
         "geoip",
         [
@@ -94,6 +95,13 @@ const DEFAULT_GEO_URLS: [(&str, [&str; 2]); 3] = [
         [
             "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat",
             "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat",
+        ],
+    ),
+    (
+        "geoapp",
+        [
+            "https://cdn.jsdelivr.net/gh/jadrens/geoapp@release/geoapp.dat",
+            "https://raw.githubusercontent.com/jadrens/geoapp/release/geoapp.dat",
         ],
     ),
     (
@@ -1886,7 +1894,7 @@ mod tests {
         );
 
         fs::write(data_dir.join("geoip.dat"), b"ip").unwrap();
-        for missing in ["geosite", "asn"] {
+        for missing in ["geosite", "geoapp", "asn"] {
             assert_eq!(
                 initial_delay(missing, Duration::from_secs(3600), &data_dir, None),
                 Duration::ZERO
@@ -1914,7 +1922,7 @@ mod tests {
                 .is_err()
         );
         assert!(empty.apply("core", dir.path(), None, None).await.is_err());
-        for kind in ["geo", "geoip", "geosite", "asn"] {
+        for kind in ["geo", "geoip", "geosite", "geoapp", "asn"] {
             assert!(empty.apply(kind, dir.path(), None, None).await.is_err());
         }
         assert!(empty.apply("ui", dir.path(), None, None).await.is_err());

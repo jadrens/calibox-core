@@ -52,6 +52,7 @@ route:
   - 'PROCESS-NAME-REGEX,^(curl|wget)$,default'               # 正则表达式，忽略大小写
   - 'PROCESS-PATH,/usr/bin/firefox,default'                  # 程序的完整路径
   - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default'             # 正则表达式，忽略大小写
+  - 'GEOAPP,telegram@android,default'                      # geoapp.dat 中的应用．按进程名或包名识别
   - 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'              # 所有条件都命中
   - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default'       # 至少一个条件命中
   - 'NOT,((NETWORK,TCP)),default'                            # 条件未命中
@@ -99,6 +100,7 @@ route:
 | `GID` | `GID,1000/2000-2005,proxy` | 本机进程的用户组 |
 | `PROCESS-NAME` / `PROCESS-PATH` | `PROCESS-NAME,curl,proxy` | 进程名（Android 为包名）/ 绝对路径 |
 | `PROCESS-NAME-REGEX` / `PROCESS-PATH-REGEX` | `PROCESS-NAME-REGEX,^(curl\|wget)$,proxy` | 正则匹配，忽略大小写 |
+| `GEOAPP` | `GEOAPP,telegram,proxy` | `geoapp.dat` 中的应用或分类；支持 `@attr`/`@!attr` 与 `!` 取反．见[应用数据库](#ying-yong-shu-ju-ku) |
 | `AND` / `OR` | `AND,((NETWORK,TCP),(DST-PORT,443)),proxy` | 可嵌套，最大深度 `63` |
 | `NOT` | `NOT,((NETWORK,TCP)),proxy` | 只能有 `1` 个子条件 |
 | `RULE-SET` | `RULE-SET,lists/media.yaml,proxy,no-resolve` | 相对 `data-dir`；不能嵌套 `RULE-SET` |
@@ -277,6 +279,28 @@ route:
 ## ASN 数据库
 
 `IP-ASN` 从 `data-dir` 读取 `ASN.mmdb`、`GeoLite2-ASN.mmdb` 或 `GeoIP2-ASN.mmdb`，支持 MaxMind 和 IPinfo 的格式．只有使用此类规则时才需要该文件，此时缺少文件，内核会自动下载 `ASN.mmdb`．来源和定时更新在 [`config.updates.asn`](/docs/config/config/#config-updates) 中设置．何时加载由 [`perf.route.load-asndata`](/docs/config/perf/#perf-route) 决定．
+
+## 应用数据库
+
+```yaml
+route:
+  - 'GEOAPP,telegram,proxy'               # 一个应用，包含所有系统的版本
+  - 'GEOAPP,category-games,DIRECT'        # 一类应用
+  - 'GEOAPP,!category-browser,DIRECT'     # 除浏览器以外的程序
+```
+
+`GEOAPP` 从 `data-dir` 读取 `geoapp.dat`，缺少文件时内核会自动下载．应用列表和名称见 [jadrens/geoapp](https://github.com/jadrens/geoapp)．来源和定时更新在 [`config.updates.geoapp`](/docs/config/config/#config-updates) 中设置．
+
+数据库只按名称识别应用，一条命中即可：
+
+| 名称 | 系统 |
+| --- | --- |
+| 进程名，忽略大小写和 `.exe` | Windows、Linux、macOS |
+| 应用名，如 `Telegram.app`，包括应用内的辅助程序 | macOS |
+| 包名，包括应用的其他进程 | Android |
+
+- 程序改名后无法识别．
+- 找不到连接所属的程序时，规则不会命中，取反时也一样．
 
 ## LUA 选路脚本
 
