@@ -2216,10 +2216,14 @@ fn respond(status: StatusCode, headers: HeaderMap, body: XBody) -> Response<XBod
 
 fn host_only(host: &str) -> &str {
     if let Some(rest) = host.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest);
+        return rest.split_once(']').map_or(host, |(h, _)| h);
     }
     match host.rsplit_once(':') {
-        Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
+        Some((h, port))
+            if !h.contains(':') && !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            h
+        }
         _ => host,
     }
 }
@@ -2411,7 +2415,7 @@ impl Server {
                 Some(authority) => authority.as_str(),
                 None => header_str(rh, "host"),
             };
-            if !host_only(host).eq_ignore_ascii_case(&s.host) {
+            if !host_only(host).eq_ignore_ascii_case(host_only(&s.host)) {
                 return empty(StatusCode::NOT_FOUND);
             }
         }
@@ -3765,6 +3769,73 @@ mod tests {
                 assert!(ended.is_ok(), "{http:?} {mode}");
             }
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_matching_accepts_ports_and_ipv6_literals() -> Result<()> {
+        use serde_json::json;
+        assert_eq!(host_only("x.example"), "x.example");
+        assert_eq!(host_only("x.example:8443"), "x.example");
+        assert_eq!(host_only("[::1]"), "::1");
+        assert_eq!(host_only("[2001:db8::1]:8443"), "2001:db8::1");
+        assert_eq!(host_only("::1"), "::1");
+        assert_eq!(host_only("2001:db8::1"), "2001:db8::1");
+
+        for http in [HttpVersion::H1, HttpVersion::H2] {
+            for host in ["x.example:8443", "[::1]", "[2001:db8::1]:8443"] {
+                let cfg = json!({
+                    "path": "/xh",
+                    "host": host,
+                    "mode": "stream-one",
+                    "sc-max-each-post-bytes": 30000
+                });
+                roundtrip(cfg.clone(), cfg, http)
+                    .await
+                    .with_context(|| format!("{http:?} {host}"))?;
+            }
+        }
+
+        let (v6_port, _) = echo_server(json!({
+            "path": "/xh",
+            "host": "[::1]:8443",
+            "mode": "stream-one"
+        }))
+        .await?;
+        let mut unbracketed = raw_request(
+            v6_port,
+            format!(
+                "POST /xh/?x_padding={} HTTP/1.1\r\nHost: ::1\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi",
+                "X".repeat(200)
+            ),
+        )
+        .await?;
+        let mut v6_out = Vec::new();
+        unbracketed.read_to_end(&mut v6_out).await?;
+        ensure!(
+            v6_out.starts_with(b"HTTP/1.1 200") && v6_out.ends_with(b"2\r\nhi\r\n0\r\n\r\n"),
+            "unexpected IPv6 response: {}",
+            String::from_utf8_lossy(&v6_out)
+        );
+
+        let (port, _) = echo_server(json!({
+            "path": "/xh",
+            "host": "x.example:8443",
+            "mode": "packet-up"
+        }))
+        .await?;
+        let mut bad = raw_request(
+            port,
+            "GET /xh/abc HTTP/1.1\r\nHost: other.example:8443\r\nConnection: close\r\n\r\n".into(),
+        )
+        .await?;
+        let mut out = Vec::new();
+        bad.read_to_end(&mut out).await?;
+        ensure!(
+            out.starts_with(b"HTTP/1.1 404"),
+            "unexpected response: {}",
+            String::from_utf8_lossy(&out)
+        );
         Ok(())
     }
 }
