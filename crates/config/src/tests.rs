@@ -2179,7 +2179,6 @@ route: ['MATCH,ftcp-tls-out']
         "type: adtp-ftcp-tls, config: { target: www.example.com:443, cipher: none }",
         "type: adtp-ftcp-tls, config: { cipher: auto }",
         "type: adtp-ftcp-tls, config: { target: www.example.com:443, cipher: auto, ftcp-mode: driver }",
-        "type: adtp-ftcp-tls, config: { target: www.example.com:443, cipher: auto, tfo: true }",
         "type: adtp-ftcp-tls, config: { target: www.example.com:443, cipher: auto, sni: www.example.com }",
         "type: adtp-ftcp, config: { target: www.example.com:443 }",
     ] {
@@ -2198,7 +2197,6 @@ route: ['MATCH,ftcp-tls-out']
         "type: adtp-ftcp-tls",
         "type: adtp-ftcp-tls, config: { sni: www.example.com, cipher: none }",
         "type: adtp-ftcp-tls, config: { cipher: auto }",
-        "type: adtp-ftcp-tls, config: { sni: www.example.com, cipher: auto, tfo: true }",
         "type: adtp-ftcp-tls, config: { sni: www.example.com, cipher: auto, target: www.example.com:443 }",
         "type: adtp-ftcp, config: { sni: www.example.com }",
     ] {

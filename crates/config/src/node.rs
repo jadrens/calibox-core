@@ -641,16 +641,6 @@ impl Node {
                 "adtp-ftcp-tls '{}' requires an encrypted cipher (not 'none')",
                 self.name
             );
-            let tfo_on = match config.get("tfo") {
-                Some(Value::Bool(b)) => *b,
-                Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("auto"),
-                _ => false,
-            };
-            ensure!(
-                !tfo_on,
-                "adtp-ftcp-tls '{}' does not support tfo",
-                self.name
-            );
             ensure!(
                 config.get("allow-udp-fallback") != Some(&Value::Bool(true)),
                 "adtp-ftcp-tls '{}' does not support allow-udp-fallback",

@@ -14,4 +14,4 @@ Windows 目前只支持 `driver`，`auto` 也会选择它．
 
 **`tfo`**: `boolean | 'auto'`
 
-是否把握手和首包数据放进 `SYN`，使新连接少用一个 RTT．仅用于 `adtp-ftcp`，两端都要开启．原理与限制见 [TCP Fast Open](/docs/protocols/adtp/#tcp-fast-open)．默认为 `false`．`auto` 与 `true` 相同：丢失后总会自动暂停使用．
+是否把握手和首包数据放进 `SYN`，使新连接少用一个 RTT．用于 `adtp-ftcp` 和 `adtp-ftcp-tls`，两端都要开启．使用 `adtp-ftcp-tls` 时，服务端还需要 `sysctl net.ipv4.tcp_fastopen=3`，且 `SYN` 中的握手没有后量子密钥交换．原理与限制见 [TCP Fast Open](/docs/protocols/adtp/#tcp-fast-open)．默认为 `false`．`auto` 与 `true` 相同：丢失后总会自动暂停使用．

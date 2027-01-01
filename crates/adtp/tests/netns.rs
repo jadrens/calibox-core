@@ -719,6 +719,92 @@ fn mimic_ebpf_fast_open_packs_syn_payload_and_saves_one_rtt() {
 
 #[test]
 #[ignore = "run inside isolated netns with CAP_NET_ADMIN and CAP_BPF"]
+fn fast_open_saves_ftcp_tls_one_rtt() {
+    const DELAY: Duration = Duration::from_millis(80);
+    let wire = Arc::new(Wire {
+        delay: DELAY,
+        ..Default::default()
+    });
+    let seen = Arc::clone(&wire);
+    joined(
+        &wire,
+        |ready| async move {
+            std::fs::write("/proc/sys/net/ipv4/tcp_fastopen", "3").unwrap();
+            let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut srv = server_cfg(FtcpMode::Raw, "0.0.0.0:4433");
+            srv.carrier = CarrierKind::FtcpTls;
+            srv.target = Some(target.local_addr().unwrap().to_string());
+            srv.cipher = CipherSuite::ChaCha20Poly1305;
+            srv.tfo = true;
+            srv.replay_window_ms = 1000;
+            echo_server(srv, ready).await;
+        },
+        async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let mut pools = Vec::new();
+            for (what, early, lossy, moved, in_syn, round_trips) in [
+                ("no cookie yet", false, false, false, 0..1usize, 3.0f64),
+                ("hello in the SYN", false, false, false, 650..780, 2.0),
+                ("data in the SYN", true, false, false, 1100..1440, 1.0),
+                (
+                    "SYNs with data get lost",
+                    true,
+                    true,
+                    false,
+                    1100..1440,
+                    3.3,
+                ),
+                ("remembered", true, false, false, 0..1, 2.0),
+                ("another network", true, false, true, 1100..1440, 1.0),
+            ] {
+                seen.drop_syn_data.store(lossy, Ordering::Relaxed);
+                let mut cfg = client_cfg(FtcpMode::Driver, "10.88.0.2:4433", AdtpMode::Fec);
+                cfg.carrier = CarrierKind::FtcpTls;
+                cfg.sni = Some("www.example.com".to_owned());
+                cfg.cipher = CipherSuite::ChaCha20Poly1305;
+                cfg.tfo = true;
+                cfg.send_earlydata = early.into();
+                let pool = AdtpClientPool::new(cfg).unwrap();
+                if moved {
+                    pool.on_network_changed();
+                }
+                *seen.opened.lock().unwrap() = None;
+                seen.syn_data.store(0, Ordering::Relaxed);
+
+                let mut hello = vec![22, 3, 1, 6, 251, 1, 0, 6, 247, 3, 3];
+                hello.extend((hello.len()..517).map(|i| i as u8));
+                let stream = pool.open_stream().await.unwrap();
+                let mut stream = stream.early_gate().watch(stream);
+                stream.write_all(&hello).await.unwrap();
+                stream.flush().await.unwrap();
+                let mut back = vec![0; hello.len()];
+                stream.read_exact(&mut back).await.unwrap();
+                assert_eq!(back, hello);
+
+                let took = seen.opened.lock().unwrap().unwrap().elapsed();
+                let took = took.as_secs_f64() / (2 * DELAY).as_secs_f64();
+                let data = seen.syn_data.load(Ordering::Relaxed);
+                println!("{what}: {took:.2} RTT, {data} bytes in the SYN");
+                assert!(in_syn.contains(&data), "{what}: {data} bytes in the SYN");
+                assert!(
+                    took > round_trips - 0.1 && took < round_trips + 0.6,
+                    "{what}: {took:.2} RTT"
+                );
+                pools.push(pool);
+            }
+            // The server took these connections over from its kernel.
+            for (i, pool) in pools.iter().enumerate() {
+                echo(pool, 1 << 20, i).await;
+            }
+            assert_eq!(seen.rst.load(Ordering::Relaxed), 0);
+            assert_eq!(seen.bad_ip_csum.load(Ordering::Relaxed), 0);
+            assert_eq!(seen.bad_tcp_csum.load(Ordering::Relaxed), 0);
+        },
+    );
+}
+
+#[test]
+#[ignore = "run inside isolated netns with CAP_NET_ADMIN and CAP_BPF"]
 fn mimic_ebpf_allow_udp_fallback_serves_faketcp_and_plain_udp_on_same_port() {
     let wire = Arc::new(Wire::default());
     joined(

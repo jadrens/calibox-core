@@ -96,7 +96,7 @@ transport:
   <!-- quote: adtp/yaml-ftcp-tls-client -->
 ```
 
-Takes the common fields of [`adtp-udp`](#type-adtp-udp), [`sni`](#sni), and the `ftcp-mode` / `driver-*` / `tun-*` fields of [`adtp-ftcp`](#type-adtp-ftcp) (`tfo` is not supported). `sni` and `psk` are required, `cipher` must not be `none`, and `send-earlydata` is `false` by default. Clients support `raw`, `driver` and `tun` on Linux and `driver` on Windows.
+Takes the common fields of [`adtp-udp`](#type-adtp-udp), [`sni`](#sni), and the `ftcp-mode` / `driver-*` / `tun-*` / `tfo` fields of [`adtp-ftcp`](#type-adtp-ftcp). `sni` and `psk` are required, `cipher` must not be `none`, and `send-earlydata` is `false` by default. Clients support `raw`, `driver` and `tun` on Linux and `driver` on Windows.
 
 <!-- quote: adtp/fields-fill-holes -->
 

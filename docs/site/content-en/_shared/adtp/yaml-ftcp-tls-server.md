@@ -10,5 +10,6 @@ config:
   #   host: www.example.org             # Host of every request. Default: the visitor's
   #   alpn: [h2, http/1.1]              # Only h2 and http/1.1. Default: [h2, http/1.1]
   ftcp-mode: auto                       # Servers support only Linux raw (auto selects raw). Default: auto
+  tfo: false                            # TCP Fast Open (true / false / auto), needed on both ends. Default: false
   <!-- quote: adtp/yaml-common -->
   <!-- quote: adtp/yaml-server -->

@@ -15,7 +15,8 @@
 //!      to `AdtpListener`.
 //!    - Wraps `AdtpListener`'s `SERVER_HELLO` reply into `ServerHello + CCS + EncryptedHandshake`
 //!      matching `target`'s measured record count/lengths (`TargetRecordProber`, `Req 5`), writes
-//!      it to the kernel `TcpStream`, and polls `ioctl(TIOCOUTQ) == 0`.
+//!      it to the kernel `TcpStream`, and polls `ioctl(TIOCOUTQ) == 0`. Meanwhile early data goes
+//!      up to `AdtpListener`, and the first answers go out through the kernel.
 //!    - Once `TIOCOUTQ == 0`: attaches `SO_ATTACH_FILTER(BPF_RET | BPF_K, 0)` to freeze kernel
 //!      ingress, re-verifies `TIOCOUTQ == 0`, drains all pre-queued kernel bytes via non-blocking
 //!      `recv(MSG_DONTWAIT)` BEFORE enabling `TCP_REPAIR = 1`, reads exact `snd_nxt`/`rcv_nxt`
@@ -66,6 +67,9 @@ const CLOSING_DRAIN_WAIT: Duration = Duration::from_millis(250);
 const MAX_PENDING_RAW_SEGS: usize = 512;
 const MAX_QUEUED_TX_PKTS: usize = 512;
 const MAX_PRE_TAKEOVER_DRAIN_BYTES: usize = 16 * 1024 * 1024;
+/// What may follow the handshake through the kernel. With the flight it fits into the first
+/// congestion window. Every byte of it puts off the takeover.
+const MAX_KERNEL_ANSWER_BYTES: usize = 10 * 1024;
 const PEEK_BUF_CAP: usize = TLS_RECORD_HDR_LEN + TLS_MAX_CIPHERTEXT_LEN;
 
 // Stable Linux UAPI `<linux/tcp.h>` constants for `TCP_REPAIR`
@@ -76,13 +80,20 @@ const TCP_QUEUE_SEQ: libc::c_int = 21;
 
 struct PendingPeer {
     hybrid_secret: [u8; 64],
-    veil: Veil,
-    expected_fin: [u8; TLS_CLIENT_FINISHED_BODY_LEN],
+    inlet: Inlet,
     /// Whether the client wants to fill holes.
     refill: bool,
     reply_tx: Option<oneshot::Sender<Vec<u8>>>,
     queued_tx: VecDeque<Vec<u8>>,
     early_raw_segs: VecDeque<(u32, u8, Bytes)>,
+}
+
+/// Takes the records of a client apart.
+struct Inlet {
+    veil: Veil,
+    /// Until it arrived.
+    expected_fin: Option<[u8; TLS_CLIENT_FINISHED_BODY_LEN]>,
+    deframer: RecordDeframer,
 }
 
 struct AdoptedFlow {
@@ -93,19 +104,64 @@ struct AdoptedFlow {
     local_port: u16,
     peer: SocketAddr,
     hybrid_secret: [u8; 64],
-    veil: Veil,
-    expected_fin: Option<[u8; TLS_CLIENT_FINISHED_BODY_LEN]>,
+    inlet: Inlet,
     snd_nxt: u32,
     rcv_nxt: u32,
     last_rx_end: u32,
     ip_id: u16,
     flow_label: u32,
     window: u16,
-    deframer: RecordDeframer,
     last_seen: Instant,
     closing_fin_seq: Option<(u32, Instant)>,
     /// If the client wants it.
     refill: Option<Refill>,
+}
+
+impl Inlet {
+    fn feed(&mut self, bytes: &[u8], ready_out: &mut Vec<Bytes>) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let mut saw_close_notify = false;
+        for chunk in bytes.chunks(16 * 1024) {
+            if self.deframer.push(chunk).is_err() {
+                self.deframer.clear();
+                return saw_close_notify;
+            }
+            loop {
+                match self.deframer.pop_record() {
+                    PoppedRecord::NeedMore => break,
+                    PoppedRecord::Invalid => {
+                        self.deframer.clear();
+                        break;
+                    }
+                    PoppedRecord::Record {
+                        content_type,
+                        mut body,
+                        ..
+                    } => {
+                        if content_type != 0x17 {
+                            continue;
+                        }
+                        let exp = self.expected_fin.as_ref();
+                        match self.veil.decode_app_body(&mut body, exp) {
+                            Some(DecodedApp::ClientFinished) => {
+                                self.expected_fin = None;
+                            }
+                            Some(DecodedApp::Packet(pkt)) => {
+                                ready_out.push(Bytes::copy_from_slice(pkt));
+                            }
+                            Some(DecodedApp::CloseNotify) => {
+                                saw_close_notify = true;
+                            }
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+        saw_close_notify
+    }
 }
 
 impl AdoptedFlow {
@@ -167,51 +223,6 @@ impl AdoptedFlow {
         }
         self.acknowledge(&mut out);
         out
-    }
-
-    fn feed_stream_bytes(&mut self, bytes: &[u8], ready_out: &mut Vec<Bytes>) -> bool {
-        if bytes.is_empty() {
-            return false;
-        }
-        let mut saw_close_notify = false;
-        for chunk in bytes.chunks(16 * 1024) {
-            if self.deframer.push(chunk).is_err() {
-                self.deframer.clear();
-                return saw_close_notify;
-            }
-            loop {
-                match self.deframer.pop_record() {
-                    PoppedRecord::NeedMore => break,
-                    PoppedRecord::Invalid => {
-                        self.deframer.clear();
-                        break;
-                    }
-                    PoppedRecord::Record {
-                        content_type,
-                        mut body,
-                        ..
-                    } => {
-                        if content_type != 0x17 {
-                            continue;
-                        }
-                        let exp = self.expected_fin.as_ref();
-                        match self.veil.decode_app_body(&mut body, exp) {
-                            Some(DecodedApp::ClientFinished) => {
-                                self.expected_fin = None;
-                            }
-                            Some(DecodedApp::Packet(pkt)) => {
-                                ready_out.push(Bytes::copy_from_slice(pkt));
-                            }
-                            Some(DecodedApp::CloseNotify) => {
-                                saw_close_notify = true;
-                            }
-                            None => {}
-                        }
-                    }
-                }
-            }
-        }
-        saw_close_notify
     }
 }
 
@@ -281,7 +292,7 @@ impl ServerShared {
             if flow.closing_fin_seq.is_some() {
                 return;
             }
-            let alert = flow.veil.encode_close_notify();
+            let alert = flow.inlet.veil.encode_close_notify();
             let alert_seq = flow.snd_nxt;
             let fin_seq = alert_seq.wrapping_add(alert.len() as u32);
             flow.snd_nxt = fin_seq.wrapping_add(1);
@@ -353,11 +364,11 @@ impl ServerShared {
                             };
                             let eff_seq = seg_end.wrapping_sub(slice.len() as u32);
                             if eff_seq != flow.last_rx_end {
-                                flow.deframer.clear();
+                                flow.inlet.deframer.clear();
                             }
                             flow.last_rx_end = seg_end;
                             flow.rcv_nxt = seg_end;
-                            saw_close = flow.feed_stream_bytes(slice, &mut delivered);
+                            saw_close = flow.inlet.feed(slice, &mut delivered);
                         }
 
                         let peer_fin = tcp.flags & FIN != 0;
@@ -370,7 +381,7 @@ impl ServerShared {
 
                         if saw_close || peer_fin {
                             if flow.closing_fin_seq.is_none() {
-                                let alert = flow.veil.encode_close_notify();
+                                let alert = flow.inlet.veil.encode_close_notify();
                                 let alert_seq = flow.snd_nxt;
                                 let fin_seq = alert_seq.wrapping_add(alert.len() as u32);
                                 flow.snd_nxt = fin_seq.wrapping_add(1);
@@ -451,7 +462,8 @@ impl FtcpTlsServerCarrier {
             ));
         }
 
-        let listener = open_tcp_listener(listen_addr, &opts.bind).map_err(AdtpError::Io)?;
+        let listener =
+            open_tcp_listener(listen_addr, &opts.bind, opts.tfo).map_err(AdtpError::Io)?;
         let local_addr = listener.local_addr().map_err(AdtpError::Io)?;
         let device = RawDevice::beside_listener(local_addr, &opts.bind).map_err(AdtpError::Io)?;
         let prober = TargetRecordProber::new(target, local_addr, opts.bind.clone());
@@ -539,7 +551,7 @@ impl FtcpTlsServerCarrier {
             }
             let mut out = Vec::with_capacity(count);
             for (i, pkt) in chunks.into_iter().enumerate() {
-                let Ok(rec) = flow.veil.encode_record(pkt) else {
+                let Ok(rec) = flow.inlet.veil.encode_record(pkt) else {
                     return Err(one_by_one());
                 };
                 if rec.len() + overhead(dst.is_ipv6()) > usize::from(u16::MAX) {
@@ -649,7 +661,7 @@ impl PacketCarrier for FtcpTlsServerCarrier {
                         if flow.closing_fin_seq.is_some() {
                             return Ok(());
                         }
-                        let rec = flow.veil.encode_record(packet).map_err(|e| {
+                        let rec = flow.inlet.veil.encode_record(packet).map_err(|e| {
                             io::Error::new(io::ErrorKind::InvalidInput, e.to_string())
                         })?;
                         if rec.len() + overhead(dst.is_ipv6()) > usize::from(u16::MAX) {
@@ -711,7 +723,11 @@ impl PacketCarrier for FtcpTlsServerCarrier {
     }
 }
 
-fn open_tcp_listener(listen_addr: SocketAddr, bind: &BindOptions) -> io::Result<TcpListener> {
+fn open_tcp_listener(
+    listen_addr: SocketAddr,
+    bind: &BindOptions,
+    fast_open: bool,
+) -> io::Result<TcpListener> {
     let sock = Socket::new(
         Domain::for_address(listen_addr),
         Type::STREAM,
@@ -728,7 +744,39 @@ fn open_tcp_listener(listen_addr: SocketAddr, bind: &BindOptions) -> io::Result<
     sock.set_nonblocking(true)?;
     sock.bind(&listen_addr.into())?;
     sock.listen(1024)?;
+    if fast_open && let Err(error) = accept_fast_open(&sock) {
+        tracing::warn!(%error, %listen_addr, "no TCP Fast Open");
+    }
     TcpListener::from_std(sock.into())
+}
+
+/// The kernel gives out the cookies and accepts connections whose SYN had data.
+fn accept_fast_open(sock: &Socket) -> io::Result<()> {
+    let waiting: libc::c_int = 1024;
+    // SAFETY: the option is an integer that outlives the call.
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_FASTOPEN,
+            (&raw const waiting).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let allowed = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_fastopen")?;
+    if allowed
+        .trim()
+        .parse::<u32>()
+        .is_ok_and(|bits| bits & 2 == 0)
+    {
+        return Err(io::Error::other(
+            "servers need the sysctl net.ipv4.tcp_fastopen = 3",
+        ));
+    }
+    Ok(())
 }
 
 async fn run_accept_loop(
@@ -861,8 +909,11 @@ async fn handle_accepted_connection(
             peer_addr,
             PeerEntry::Pending(PendingPeer {
                 hybrid_secret: prepared.hybrid_secret,
-                veil,
-                expected_fin,
+                inlet: Inlet {
+                    veil,
+                    expected_fin: Some(expected_fin),
+                    deframer: RecordDeframer::new(),
+                },
                 refill: verified.refill,
                 reply_tx: Some(reply_tx),
                 queued_tx: VecDeque::new(),
@@ -903,9 +954,42 @@ async fn handle_accepted_connection(
     // Step 4: Poll `TIOCOUTQ == 0` within bounded timeout before kernel -> userspace takeover.
     let takeover_deadline = Instant::now() + handshake_timeout;
     let fd = stream.as_raw_fd();
+    let mut saw_early_close = false;
+    let mut answers = Vec::new();
+    let (mut answered, mut written) = (0, 0);
     loop {
+        // The takeover takes a round trip. Early data and its answer do not wait for it.
+        let Ok(arrived) = drain_kernel_recv_before_repair(fd) else {
+            return;
+        };
+        let mut early = Vec::new();
+        if let Some(PeerEntry::Pending(pending)) = shared.peers.lock().unwrap().get_mut(&peer_addr)
+        {
+            saw_early_close |= pending.inlet.feed(&arrived, &mut early);
+            while pending.inlet.expected_fin.is_some()
+                && let Some(packet) = pending.queued_tx.front()
+                && answered + packet.len() <= MAX_KERNEL_ANSWER_BYTES
+            {
+                answered += packet.len();
+                if let Ok(record) = pending.inlet.veil.encode_record(packet) {
+                    answers.extend_from_slice(&record);
+                }
+                pending.queued_tx.pop_front();
+            }
+        }
+        for packet in early {
+            let _ = shared.ready_tx.send((packet, peer_addr));
+        }
+        if written < answers.len() {
+            match stream.try_write(&answers[written..]) {
+                Ok(n) => written += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return,
+            }
+        }
         match tiocoutq(fd) {
-            Ok(0) => break,
+            // It is also 0 as long as a connection by Fast Open waits for the ACK of the client.
+            Ok(0) if written == answers.len() && is_established(fd) => break,
             Ok(_) => {
                 if Instant::now() >= takeover_deadline || poll_hup_or_err(fd) {
                     return;
@@ -955,7 +1039,6 @@ async fn handle_accepted_connection(
 
     let mut ready_pkts = Vec::new();
     let mut to_flush_records: Vec<(Header, u16, Vec<u8>)> = Vec::new();
-    let mut saw_early_close = false;
 
     {
         let mut peers = shared.peers.lock().unwrap();
@@ -968,22 +1051,20 @@ async fn handle_accepted_connection(
             local_port: shared.local_addr.port(),
             peer: peer_addr,
             hybrid_secret: pending.hybrid_secret,
-            veil: pending.veil,
-            expected_fin: Some(pending.expected_fin),
+            inlet: pending.inlet,
             snd_nxt,
             rcv_nxt,
             last_rx_end: rcv_nxt,
             ip_id,
             flow_label,
             window: u16::MAX,
-            deframer: RecordDeframer::new(),
             last_seen: Instant::now(),
             closing_fin_seq: None,
             refill: (pending.refill).then(|| Refill::new(snd_nxt, rcv_nxt, Instant::now())),
         });
 
         if !drained_bytes.is_empty() {
-            saw_early_close |= adopted.feed_stream_bytes(&drained_bytes, &mut ready_pkts);
+            saw_early_close |= adopted.inlet.feed(&drained_bytes, &mut ready_pkts);
         }
         for (seq, flags, seg_bytes) in pending.early_raw_segs {
             let seg_end = seq.wrapping_add(seg_bytes.len() as u32);
@@ -1000,11 +1081,11 @@ async fn handle_accepted_connection(
                 };
                 let eff_seq = seg_end.wrapping_sub(slice.len() as u32);
                 if eff_seq != adopted.last_rx_end {
-                    adopted.deframer.clear();
+                    adopted.inlet.deframer.clear();
                 }
                 adopted.last_rx_end = seg_end;
                 adopted.rcv_nxt = seg_end;
-                saw_early_close |= adopted.feed_stream_bytes(slice, &mut ready_pkts);
+                saw_early_close |= adopted.inlet.feed(slice, &mut ready_pkts);
             }
             if flags & FIN != 0 {
                 let fin_end = seg_end.wrapping_add(1);
@@ -1017,7 +1098,7 @@ async fn handle_accepted_connection(
 
         let qlen = pending.queued_tx.len();
         for (i, pkt) in pending.queued_tx.into_iter().enumerate() {
-            if let Ok(rec) = adopted.veil.encode_record(&pkt) {
+            if let Ok(rec) = adopted.inlet.veil.encode_record(&pkt) {
                 let seq = adopted.snd_nxt;
                 adopted.snd_nxt = seq.wrapping_add(rec.len() as u32);
                 let ack = adopted.rcv_nxt;
@@ -1107,6 +1188,23 @@ fn tiocoutq(fd: RawFd) -> io::Result<libc::c_int> {
     } else {
         Ok(unsent)
     }
+}
+
+fn is_established(fd: RawFd) -> bool {
+    const ESTABLISHED: u8 = 1;
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::tcp_info>() as libc::socklen_t;
+    // SAFETY: `info` has room for `len` bytes.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&raw mut info).cast(),
+            &mut len,
+        )
+    };
+    rc == 0 && info.tcpi_state == ESTABLISHED
 }
 
 fn poll_hup_or_err(fd: RawFd) -> bool {
