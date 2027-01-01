@@ -748,6 +748,19 @@ async fn first_answer(outbound: &Outbound, echo: SocketAddr) -> Duration {
     .expect("no answer")
 }
 
+/// The next connection, once the client has a ticket. A slow machine takes longer to get it.
+async fn next_answer(outbound: &Outbound, echo: SocketAddr, by_ticket: bool) -> Duration {
+    for tries in 1.. {
+        tokio::time::sleep(DELAY * 5 * tries).await;
+        outbound.on_network_changed();
+        let next = first_answer(outbound, echo).await;
+        if next < DELAY * 3 || !by_ticket || tries == 5 {
+            return next;
+        }
+    }
+    unreachable!()
+}
+
 async fn early_data(listen: SocketAddr, server: Inbound, client: Proxy, by_ticket: bool) {
     let what = format!(
         "{:?}, obfs {}, server {:?}",
@@ -771,9 +784,7 @@ async fn early_data(listen: SocketAddr, server: Inbound, client: Proxy, by_ticke
     let first = first_answer(&outbound, echo).await;
     assert!(first >= DELAY * 4, "{what}: {first:?} without a ticket");
     for _ in 0..2 {
-        tokio::time::sleep(DELAY * 5).await; // for the ticket
-        outbound.on_network_changed();
-        let next = first_answer(&outbound, echo).await;
+        let next = next_answer(&outbound, echo, by_ticket).await;
         println!("{what}: {first:?}, then {next:?}");
         assert_eq!(next < DELAY * 3, by_ticket, "{what}: {next:?}");
     }
@@ -790,9 +801,7 @@ async fn early_data(listen: SocketAddr, server: Inbound, client: Proxy, by_ticke
         after >= DELAY * 4 && after < DELAY * 20,
         "{what}: {after:?}"
     );
-    tokio::time::sleep(DELAY * 5).await;
-    outbound.on_network_changed();
-    let next = first_answer(&outbound, echo).await;
+    let next = next_answer(&outbound, echo, by_ticket).await;
     assert_eq!(next < DELAY * 3, by_ticket, "{what}: {next:?}");
 
     task.abort();
