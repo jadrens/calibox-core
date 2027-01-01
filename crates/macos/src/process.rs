@@ -1,30 +1,41 @@
 //! Process and UID ownership lookup for local TCP/UDP sockets via macOS `libproc`.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+#[cfg(target_os = "macos")]
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::{CStr, c_int, c_void},
     mem::{MaybeUninit, size_of},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::PathBuf,
     sync::OnceLock,
     time::{Duration, Instant},
 };
+use std::{
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::PathBuf,
+};
 
+#[cfg(target_os = "macos")]
 use parking_lot::Mutex;
 
+#[cfg(target_os = "macos")]
 const TUPLE_CACHE_TTL: Duration = Duration::from_secs(2);
+#[cfg(target_os = "macos")]
 const MAX_TUPLE_CACHE: usize = 1024;
+#[cfg(target_os = "macos")]
 const MAX_MRU_PIDS: usize = 24;
+#[cfg(target_os = "macos")]
 const MAX_PID_META_CACHE: usize = 512;
 
 const SOCK_KIND_TCP: u8 = 1;
 const SOCK_KIND_UDP: u8 = 2;
+const VFLAG_IPV4: u8 = 1;
+const VFLAG_IPV6: u8 = 2;
 
 #[repr(C)]
 struct RawSocketInfo {
     kind: u8,
-    local_v6: u8,
-    remote_v6: u8,
+    is_v6: u8,
+    vflags: u8,
     tcp_listen: u8,
     local_port: u16,
     remote_port: u16,
@@ -34,6 +45,7 @@ struct RawSocketInfo {
     gid: u32,
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn calibox_macos_fd_socket(pid: c_int, fd: i32, out: *mut RawSocketInfo) -> c_int;
 }
@@ -48,6 +60,7 @@ pub struct SocketOwner {
     pub mark: Option<u32>,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct TupleKey {
     proto: u8,
@@ -55,6 +68,7 @@ struct TupleKey {
     target: Option<SocketAddr>,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone)]
 struct CachedTuple {
     owner: SocketOwner,
@@ -62,6 +76,7 @@ struct CachedTuple {
     recorded_at: Instant,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone)]
 struct PidMeta {
     uid: u32,
@@ -70,12 +85,14 @@ struct PidMeta {
     path: Option<PathBuf>,
 }
 
+#[cfg(target_os = "macos")]
 struct LookupState {
     tuples: HashMap<TupleKey, CachedTuple>,
     mru_pids: VecDeque<i32>,
     pid_meta: HashMap<(i32, u64, u64), PidMeta>,
 }
 
+#[cfg(target_os = "macos")]
 impl LookupState {
     fn new() -> Self {
         let mut mru_pids = VecDeque::with_capacity(MAX_MRU_PIDS);
@@ -139,6 +156,7 @@ impl LookupState {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn state() -> &'static Mutex<LookupState> {
     static STATE: OnceLock<Mutex<LookupState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(LookupState::new()))
@@ -166,6 +184,7 @@ fn parse_proto(network: &str) -> Option<u8> {
 }
 
 /// Fast non-blocking cache lookup for a recently resolved socket owner.
+#[cfg(target_os = "macos")]
 pub fn socket_owner_quick(
     source: SocketAddr,
     target: Option<SocketAddr>,
@@ -183,6 +202,7 @@ pub fn socket_owner_quick(
 }
 
 /// Look up the process and UID/GID owning `source` (and optionally connected to `target`).
+#[cfg(target_os = "macos")]
 pub fn socket_owner(
     source: SocketAddr,
     target: Option<SocketAddr>,
@@ -258,12 +278,53 @@ pub fn socket_owner(
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MatchKind {
     None,
     Wildcard(u32, u32),
     Exact(u32, u32),
 }
 
+fn match_raw_socket(
+    proto: u8,
+    source: SocketAddr,
+    target: Option<SocketAddr>,
+    sock: &RawSocketInfo,
+) -> MatchKind {
+    if sock.kind != proto || sock.local_port != source.port() {
+        return MatchKind::None;
+    }
+    let local_ip = decode_ip(sock.is_v6, &sock.local_ip);
+    if proto == SOCK_KIND_TCP {
+        if sock.tcp_listen != 0 || local_ip != source.ip() {
+            return MatchKind::None;
+        }
+        if let Some(dst) = target {
+            let remote_ip = decode_ip(sock.is_v6, &sock.remote_ip);
+            if sock.remote_port != dst.port() || remote_ip != dst.ip() {
+                return MatchKind::None;
+            }
+        }
+        MatchKind::Exact(sock.uid, sock.gid)
+    } else if local_ip == source.ip() {
+        MatchKind::Exact(sock.uid, sock.gid)
+    } else if local_ip.is_unspecified() {
+        let family_ok = if source.is_ipv4() {
+            (sock.vflags & VFLAG_IPV4) != 0
+        } else {
+            (sock.vflags & VFLAG_IPV6) != 0
+        };
+        if family_ok {
+            MatchKind::Wildcard(sock.uid, sock.gid)
+        } else {
+            MatchKind::None
+        }
+    } else {
+        MatchKind::None
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn list_all_pids() -> Vec<i32> {
     // SAFETY: passing null buffer queries the required byte capacity.
     let needed = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
@@ -283,6 +344,7 @@ fn list_all_pids() -> Vec<i32> {
     pids
 }
 
+#[cfg(target_os = "macos")]
 fn scan_pid(pid: i32, proto: u8, source: SocketAddr, target: Option<SocketAddr>) -> MatchKind {
     // SAFETY: null buffer queries the byte size needed for the process FD table.
     let needed =
@@ -328,25 +390,12 @@ fn scan_pid(pid: i32, proto: u8, source: SocketAddr, target: Option<SocketAddr>)
         }
         // SAFETY: `calibox_macos_fd_socket` returned 0 after initializing all fields.
         let sock = unsafe { raw.assume_init() };
-        if sock.kind != proto || sock.local_port != source.port() {
-            continue;
-        }
-        let local_ip = decode_ip(sock.local_v6, &sock.local_ip);
-        if proto == SOCK_KIND_TCP {
-            if sock.tcp_listen != 0 || local_ip != source.ip() {
-                continue;
+        match match_raw_socket(proto, source, target, &sock) {
+            MatchKind::Exact(uid, gid) => return MatchKind::Exact(uid, gid),
+            MatchKind::Wildcard(uid, gid) if wildcard.is_none() => {
+                wildcard = Some((uid, gid));
             }
-            if let Some(dst) = target {
-                let remote_ip = decode_ip(sock.remote_v6, &sock.remote_ip);
-                if sock.remote_port != dst.port() || remote_ip != dst.ip() {
-                    continue;
-                }
-            }
-            return MatchKind::Exact(sock.uid, sock.gid);
-        } else if local_ip == source.ip() {
-            return MatchKind::Exact(sock.uid, sock.gid);
-        } else if local_ip.is_unspecified() && wildcard.is_none() {
-            wildcard = Some((sock.uid, sock.gid));
+            _ => {}
         }
     }
 
@@ -356,6 +405,7 @@ fn scan_pid(pid: i32, proto: u8, source: SocketAddr, target: Option<SocketAddr>)
     }
 }
 
+#[cfg(target_os = "macos")]
 fn c_chars_to_string(chars: &[libc::c_char]) -> Option<String> {
     let nul = chars.iter().position(|&c| c == 0).unwrap_or(chars.len());
     if nul == 0 {
@@ -366,6 +416,7 @@ fn c_chars_to_string(chars: &[libc::c_char]) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+#[cfg(target_os = "macos")]
 fn read_pid_meta(pid: i32, fallback_uid: u32, fallback_gid: u32) -> PidMeta {
     let mut bsd = MaybeUninit::<libc::proc_bsdinfo>::zeroed();
     // SAFETY: `bsd` is writable for `size_of::<proc_bsdinfo>()`.
@@ -414,6 +465,7 @@ fn read_pid_meta(pid: i32, fallback_uid: u32, fallback_gid: u32) -> PidMeta {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn read_pid_path(pid: i32) -> Option<PathBuf> {
     let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: `buf` is writable for `buf.len()` bytes.
@@ -434,6 +486,7 @@ fn read_pid_path(pid: i32) -> Option<PathBuf> {
     (!text.is_empty()).then(|| PathBuf::from(text))
 }
 
+#[cfg(target_os = "macos")]
 fn build_owner(pid: i32, sock_uid: u32, sock_gid: u32, need_process: bool) -> SocketOwner {
     if !need_process {
         let meta = read_pid_meta(pid, sock_uid, sock_gid);
@@ -458,10 +511,71 @@ fn build_owner(pid: i32, sock_uid: u32, sock_gid: u32, need_process: bool) -> So
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{TcpListener, TcpStream, UdpSocket};
 
     #[test]
+    fn wildcard_udp_matches_only_compatible_ip_families() {
+        let port = 5353u16;
+        let q4: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let q6: SocketAddr = format!("[::1]:{port}").parse().unwrap();
+
+        let v4_wildcard = RawSocketInfo {
+            kind: SOCK_KIND_UDP,
+            is_v6: 0,
+            vflags: VFLAG_IPV4,
+            tcp_listen: 0,
+            local_port: port,
+            remote_port: 0,
+            local_ip: [0; 16],
+            remote_ip: [0; 16],
+            uid: 501,
+            gid: 20,
+        };
+        assert_eq!(
+            match_raw_socket(SOCK_KIND_UDP, q4, None, &v4_wildcard),
+            MatchKind::Wildcard(501, 20)
+        );
+        assert_eq!(
+            match_raw_socket(SOCK_KIND_UDP, q6, None, &v4_wildcard),
+            MatchKind::None,
+            "IPv4 0.0.0.0 socket cannot send IPv6 packets"
+        );
+
+        let v6_only_wildcard = RawSocketInfo {
+            is_v6: 1,
+            vflags: VFLAG_IPV6,
+            uid: 502,
+            ..v4_wildcard
+        };
+        assert_eq!(
+            match_raw_socket(SOCK_KIND_UDP, q6, None, &v6_only_wildcard),
+            MatchKind::Wildcard(502, 20)
+        );
+        assert_eq!(
+            match_raw_socket(SOCK_KIND_UDP, q4, None, &v6_only_wildcard),
+            MatchKind::None,
+            "IPV6_V6ONLY [::] socket cannot send IPv4 packets"
+        );
+
+        let dual_stack_wildcard = RawSocketInfo {
+            is_v6: 1,
+            vflags: VFLAG_IPV4 | VFLAG_IPV6,
+            uid: 503,
+            ..v4_wildcard
+        };
+        assert_eq!(
+            match_raw_socket(SOCK_KIND_UDP, q4, None, &dual_stack_wildcard),
+            MatchKind::Wildcard(503, 20)
+        );
+        assert_eq!(
+            match_raw_socket(SOCK_KIND_UDP, q6, None, &dual_stack_wildcard),
+            MatchKind::Wildcard(503, 20)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn resolves_current_process_for_tcp_and_udp_v4_v6_and_caches() {
+        use std::net::{TcpListener, TcpStream, UdpSocket};
         let exe = std::env::current_exe().unwrap();
         let exe_name = exe.file_name().unwrap().to_string_lossy().into_owned();
         let my_uid = unsafe { libc::geteuid() };
@@ -557,7 +671,7 @@ mod tests {
             "wildcard udp quick",
         );
 
-        // Dual-stack wildcard `[::]:0` UDP queried with `[::1]`
+        // Dual-stack wildcard `[::]:0` UDP queried with `[::1]` and `127.0.0.1`
         if let Ok(uds) = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)
             && uds.set_only_v6(false).is_ok()
             && uds
@@ -570,6 +684,31 @@ mod tests {
                 socket_owner(uds_query6, None, "udp", true).expect("dual-stack v6 udp owner"),
                 "dual-stack v6 udp",
             );
+            let uds_query4: SocketAddr = format!("127.0.0.1:{uds_port}").parse().unwrap();
+            check_owner(
+                socket_owner(uds_query4, None, "udp", true).expect("dual-stack v4 udp owner"),
+                "dual-stack v4 udp",
+            );
+        }
+
+        // IPv6-only wildcard `[::]` UDP must not match an IPv4 source on the same port.
+        if let Ok(p4) = UdpSocket::bind("127.0.0.1:0") {
+            let port = p4.local_addr().unwrap().port();
+            if let Ok(uv6) = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)
+                && uv6.set_only_v6(true).is_ok()
+                && uv6
+                    .bind(&format!("[::]:{port}").parse::<SocketAddr>().unwrap().into())
+                    .is_ok()
+            {
+                drop(p4);
+                let q4: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+                let q6: SocketAddr = format!("[::1]:{port}").parse().unwrap();
+                assert!(socket_owner(q4, None, "udp", true).is_none());
+                check_owner(
+                    socket_owner(q6, None, "udp", true).expect("v6-only wildcard udp owner"),
+                    "v6-only wildcard udp",
+                );
+            }
         }
 
         // IPv6 UDP

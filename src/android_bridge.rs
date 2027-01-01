@@ -1380,7 +1380,11 @@ mod owner {
             Native.system_hosts()
         }
 
-        fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>> {
+        fn system_proxy(
+            &self,
+            kind: &str,
+            address: SocketAddr,
+        ) -> Result<Box<dyn crate::platform::SystemProxy>> {
             Native.system_proxy(kind, address)
         }
 

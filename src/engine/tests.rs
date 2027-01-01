@@ -602,7 +602,11 @@ mod icmp_e2e_tests {
         ) -> Option<calibox_linux::SocketOwner> {
             None
         }
-        fn system_proxy(&self, _: &str, _: SocketAddr) -> Result<Box<dyn Send>> {
+        fn system_proxy(
+            &self,
+            _: &str,
+            _: SocketAddr,
+        ) -> Result<Box<dyn crate::platform::SystemProxy>> {
             anyhow::bail!("unused")
         }
     }
@@ -3050,7 +3054,11 @@ mod find_tests {
                 name: inspect_process.then(|| "curl".into()),
             })
         }
-        fn system_proxy(&self, _: &str, _: SocketAddr) -> Result<Box<dyn Send>> {
+        fn system_proxy(
+            &self,
+            _: &str,
+            _: SocketAddr,
+        ) -> Result<Box<dyn crate::platform::SystemProxy>> {
             anyhow::bail!("unused")
         }
     }
