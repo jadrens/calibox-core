@@ -376,6 +376,8 @@ inbounds:                                       # 入站监听器列表（至少
   #   auth-timeout: 3s                          # 客户端完成认证的超时上限（默认 3s）
   #   congestion-control: cubic                 # QUIC 拥塞控制算法：cubic（默认）| bbr | new_reno
   #   zero-rtt-handshake: false                 # 是否允许 QUIC 0-RTT 握手（默认 false）
+  #   ext:
+  #     send-earlydata: false                   # 接受首包中的数据（默认 false）
   #   heartbeat: 10s                            # TUIC 心跳帧发送间隔（默认 10s）
   #   idle-timeout: 30s                         # QUIC 连接空闲关闭超时（默认 30s）
   #   # keep-alive-period: 10s                  # [可选] QUIC 传输层保活间隔（0 或省略为关闭）
@@ -843,6 +845,8 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #   # udp-over-stream-version: 2              # [可选] 配合 udp-over-stream: true 指定协议版本：1 | 2（默认 2）
   #   congestion-control: cubic                 # QUIC 拥塞控制算法：cubic（默认）| bbr | new_reno
   #   zero-rtt-handshake: false                 # 是否启用 QUIC 0-RTT 握手（默认 false）
+  #   ext:
+  #     send-earlydata: false                   # 重连时随首包发送数据（默认 false）
   #   heartbeat: 10s                            # TUIC 心跳帧间隔（整数秒或时长字符串，默认 10s）
   #   idle-timeout: 30s                         # QUIC 连接空闲关闭超时（默认 30s）
   #   # keep-alive-period: 10s                  # [可选] QUIC 传输层保活间隔（0 或省略为关闭）

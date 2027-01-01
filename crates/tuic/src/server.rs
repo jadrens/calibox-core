@@ -3,11 +3,12 @@
 
 use crate::client::QuicStream;
 use crate::config::{Inbound, QuicTuning, build_server_tls, build_transport_config};
+use crate::early::{TICKET_LEN, Tickets};
 use crate::protocol::{
-    Address, CMD_AUTHENTICATE, CMD_CONNECT, CMD_DISSOCIATE, CMD_HEARTBEAT, CMD_PACKET,
-    Defragmenter, ERROR_AUTH_FAILED, ERROR_AUTH_TIMEOUT, ERROR_BAD_COMMAND, ERROR_PROTOCOL,
-    PacketFrame, VERSION, derive_auth_token, fragment_packet, parse_authenticate_body,
-    verify_auth_token,
+    Address, CMD_AUTHENTICATE, CMD_CONNECT, CMD_DISSOCIATE, CMD_EARLY_AUTHENTICATE, CMD_HEARTBEAT,
+    CMD_PACKET, CMD_TICKET, Defragmenter, ERROR_AUTH_FAILED, ERROR_AUTH_TIMEOUT, ERROR_BAD_COMMAND,
+    ERROR_PROTOCOL, PacketFrame, VERSION, derive_auth_token, fragment_packet,
+    parse_authenticate_body, verify_auth_token,
 };
 use crate::uot::{is_uot_magic, serve_stream as serve_uot_stream};
 use anyhow::{Context, Result, bail};
@@ -43,6 +44,8 @@ struct ServerState {
     allow_udp: bool,
     auth_timeout: Duration,
     zero_rtt: bool,
+    /// With `ext.send-earlydata`.
+    tickets: Option<Arc<Tickets>>,
     udp_idle_timeout: Duration,
     handler: Arc<dyn Handler>,
 }
@@ -66,7 +69,7 @@ pub fn prepare_with_interface(
     handler: Arc<dyn Handler>,
 ) -> Result<impl Future<Output = Result<()>> + Send + 'static + use<>> {
     config.check()?;
-    let server_crypto = build_server_tls(&config.tls, config.zero_rtt_handshake)?;
+    let server_crypto = build_server_tls(&config.tls, config.early_data())?;
     let transport_cfg = Arc::new(build_transport_config(&QuicTuning::from_inbound(&config))?);
 
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
@@ -102,7 +105,8 @@ pub fn prepare_with_interface(
         users: Arc::new(users),
         allow_udp: config.allow_udp,
         auth_timeout: config.effective_auth_timeout(),
-        zero_rtt: config.zero_rtt_handshake,
+        zero_rtt: config.early_data(),
+        tickets: config.ext.send_earlydata.then(Arc::default),
         udp_idle_timeout: config.effective_udp_idle_timeout(),
         handler,
     };
@@ -499,6 +503,19 @@ async fn handle_uni_stream(
             let _ = auth_tx.send(AuthStatus::Authenticated(user.index));
             Ok(())
         }
+        CMD_EARLY_AUTHENTICATE if state.tickets.is_some() => {
+            let mut ticket = [0u8; TICKET_LEN];
+            uni.read_exact(&mut ticket)
+                .await
+                .context("read tuic ticket")?;
+            // The normal authentication follows, so a ticket that is not known is no failure.
+            if let Some(user) = state.tickets.as_ref().and_then(|t| t.take(&ticket))
+                && !auth_done.swap(true, Ordering::AcqRel)
+            {
+                let _ = auth_tx.send(AuthStatus::Authenticated(user));
+            }
+            Ok(())
+        }
         CMD_PACKET => {
             if !state.allow_udp {
                 return Ok(());
@@ -544,7 +561,7 @@ async fn handle_uni_stream(
 }
 
 async fn handle_bi_stream(
-    send: quinn::SendStream,
+    mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
     conn: quinn::Connection,
     peer: SocketAddr,
@@ -558,6 +575,15 @@ async fn handle_bi_stream(
     if hdr[0] != VERSION {
         conn.close(ERROR_PROTOCOL.into(), b"unsupported version");
         bail!("unsupported tuic version: {:#04x}", hdr[0]);
+    }
+    if hdr[1] == CMD_TICKET {
+        let Some(tickets) = &state.tickets else {
+            return Ok(());
+        };
+        let user = wait_for_auth(auth_rx, state.auth_timeout).await?;
+        send.write_all(&tickets.issue(user)).await?;
+        send.finish()?;
+        return Ok(());
     }
     if hdr[1] != CMD_CONNECT {
         conn.close(ERROR_BAD_COMMAND.into(), b"bad bi command");

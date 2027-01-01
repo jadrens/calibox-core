@@ -122,6 +122,14 @@ impl User {
     }
 }
 
+/// What the TUIC protocol does not describe. Both ends have to be calibox.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Ext {
+    /// See [`crate::early`].
+    pub send_earlydata: bool,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Proxy {
@@ -144,6 +152,8 @@ pub struct Proxy {
     pub congestion_control: CongestionControl,
     #[serde(default)]
     pub zero_rtt_handshake: bool,
+    #[serde(default)]
+    pub ext: Ext,
     #[serde(
         default = "default_heartbeat",
         deserialize_with = "deserialize_duration_opt"
@@ -220,6 +230,8 @@ pub struct Inbound {
     pub auth_timeout: Option<Duration>,
     #[serde(default)]
     pub zero_rtt_handshake: bool,
+    #[serde(default)]
+    pub ext: Ext,
     #[serde(
         default = "default_heartbeat",
         deserialize_with = "deserialize_duration_opt"
@@ -247,6 +259,10 @@ pub struct Inbound {
 }
 
 impl Inbound {
+    pub fn early_data(&self) -> bool {
+        self.zero_rtt_handshake || self.ext.send_earlydata
+    }
+
     pub fn check(&self) -> Result<()> {
         if self.users.is_empty() {
             bail!("tuic inbound requires at least one user");
@@ -261,7 +277,7 @@ impl Inbound {
         if self.tls.certs.is_empty() {
             bail!("tuic inbound requires TLS certificate configuration");
         }
-        let _ = build_server_tls(&self.tls, self.zero_rtt_handshake)?;
+        let _ = build_server_tls(&self.tls, self.early_data())?;
         let _ = build_transport_config(&QuicTuning::from_inbound(self))?;
         Ok(())
     }
@@ -792,7 +808,12 @@ pub fn build_server_tls(
     if let Some(alpn) = &tls.alpn {
         cfg.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
     }
-    cfg.max_early_data_size = if zero_rtt { u32::MAX } else { 0 };
+    if zero_rtt {
+        cfg.max_early_data_size = u32::MAX;
+        // Early data needs sessions that the server remembers, and each is used once.
+        cfg.session_storage =
+            rustls::server::ServerSessionMemoryCache::new(crate::early::MAX_TICKETS);
+    }
 
     quinn::crypto::rustls::QuicServerConfig::try_from(cfg)
         .context("convert rustls ServerConfig to QuicServerConfig")

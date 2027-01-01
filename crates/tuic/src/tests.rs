@@ -207,6 +207,7 @@ fn config_conflict_validation() {
         udp_over_stream_version: None,
         congestion_control: CongestionControl::Bbr,
         zero_rtt_handshake: false,
+        ext: Default::default(),
         heartbeat: None,
         idle_timeout: None,
         keep_alive_period: None,
@@ -244,7 +245,10 @@ async fn start_test_server(
         allow_udp: true,
         congestion_control: cc,
         auth_timeout: Some(Duration::from_secs(3)),
-        zero_rtt_handshake: zero_rtt,
+        zero_rtt_handshake: false,
+        ext: crate::Ext {
+            send_earlydata: zero_rtt,
+        },
         heartbeat: Some(Duration::from_secs(2)),
         udp_idle_timeout: Some(Duration::from_secs(10)),
         idle_timeout: Some(Duration::from_secs(15)),
@@ -291,7 +295,10 @@ fn make_proxy(
         udp_over_stream,
         udp_over_stream_version: None,
         congestion_control: cc,
-        zero_rtt_handshake: zero_rtt,
+        zero_rtt_handshake: false,
+        ext: crate::Ext {
+            send_earlydata: zero_rtt,
+        },
         heartbeat: Some(Duration::from_secs(2)),
         idle_timeout: Some(Duration::from_secs(15)),
         keep_alive_period: None,
@@ -607,6 +614,7 @@ async fn slow_udp_associate_neither_blocks_other_flows_nor_duplicates_session_an
         congestion_control: CongestionControl::Bbr,
         auth_timeout: Some(Duration::from_secs(3)),
         zero_rtt_handshake: false,
+        ext: Default::default(),
         heartbeat: Some(Duration::from_secs(2)),
         udp_idle_timeout: Some(Duration::from_secs(10)),
         idle_timeout: Some(Duration::from_secs(15)),
@@ -898,4 +906,231 @@ async fn address_domain_length_bounds() {
         0xBB,
     ];
     assert!(PacketFrame::decode_datagram(&dgram).is_err());
+}
+
+mod early {
+    use super::*;
+    use std::time::Instant;
+    use tokio::net::UdpSocket;
+
+    const DELAY: Duration = Duration::from_millis(60);
+    const RTT: Duration = Duration::from_millis(120);
+
+    /// A line with a delay to a server that can be exchanged.
+    async fn line(server: SocketAddr) -> (SocketAddr, Arc<parking_lot::Mutex<SocketAddr>>) {
+        let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = front.local_addr().unwrap();
+        let server = Arc::new(parking_lot::Mutex::new(server));
+        let to = server.clone();
+        tokio::spawn(async move {
+            let mut flows = std::collections::HashMap::new();
+            let mut buf = vec![0; 2048];
+            loop {
+                let (n, client) = front.recv_from(&mut buf).await.unwrap();
+                let back = match flows.get(&client) {
+                    Some(back) => Arc::clone(back),
+                    None => {
+                        let back = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                        let to = *to.lock();
+                        back.connect(to).await.unwrap();
+                        flows.insert(client, back.clone());
+                        let (front, from) = (front.clone(), back.clone());
+                        tokio::spawn(async move {
+                            let mut buf = vec![0; 2048];
+                            while let Ok(n) = from.recv(&mut buf).await {
+                                let (front, data) = (front.clone(), buf[..n].to_vec());
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(DELAY).await;
+                                    let _ = front.send_to(&data, client).await;
+                                });
+                            }
+                        });
+                        back
+                    }
+                };
+                let data = buf[..n].to_vec();
+                tokio::spawn(async move {
+                    tokio::time::sleep(DELAY).await;
+                    let _ = back.send(&data).await;
+                });
+            }
+        });
+        (addr, server)
+    }
+
+    struct Setup {
+        out: Outbound,
+        user: User,
+        handler: Arc<EchoHandler>,
+        server: Arc<parking_lot::Mutex<SocketAddr>>,
+        flow: Flow,
+    }
+
+    async fn setup(server_early: bool, mode: UdpRelayMode) -> Result<Setup> {
+        let id = Uuid::new_v4();
+        let user = User {
+            name: None,
+            uuid: id.to_string(),
+            password: "example".into(),
+        };
+        let handler = Arc::new(EchoHandler::default());
+        let (addr, _, _) = start_test_server(
+            vec![user.clone()],
+            CongestionControl::Bbr,
+            server_early,
+            handler.clone(),
+        )
+        .await;
+        let (front, server) = line(addr).await;
+        let mut proxy = make_proxy(
+            front,
+            vec![],
+            id,
+            "example",
+            Some(mode),
+            false,
+            CongestionControl::Bbr,
+            true,
+        );
+        proxy.tls.ca = None;
+        proxy.tls.disable_cert_verify = true;
+        let flow = Flow::new(
+            Target::from("127.0.0.1:5353".parse::<SocketAddr>()?),
+            calibox_transport::Origin::new("test", front),
+        );
+        Ok(Setup {
+            out: Outbound::new(proxy)?,
+            user,
+            handler,
+            server,
+            flow,
+        })
+    }
+
+    impl Setup {
+        /// How long a first request takes, in round trips.
+        async fn first_reply(&self) -> Result<f64> {
+            let start = Instant::now();
+            let mut stream = self.out.connect(self.flow.clone()).await?;
+            stream.write_all(b"request").await?;
+            let mut reply = [0; 7];
+            stream.read_exact(&mut reply).await?;
+            assert_eq!(&reply, b"request");
+            Ok(start.elapsed().as_secs_f64() / RTT.as_secs_f64())
+        }
+
+        /// Ends the connection. The next one starts once there is a ticket, if `ticket`.
+        async fn disconnect(&self, ticket: bool) {
+            if ticket {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while self.out.ticket.lock().is_none() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the server gives a ticket");
+            }
+            self.out.on_network_changed();
+        }
+
+        /// Another server, which knows neither tickets nor sessions of the first one.
+        async fn replace_server(&self) {
+            let (addr, _, _) = start_test_server(
+                vec![self.user.clone()],
+                CongestionControl::Bbr,
+                true,
+                self.handler.clone(),
+            )
+            .await;
+            *self.server.lock() = addr;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_connection_gets_its_first_reply_after_one_round_trip() -> Result<()> {
+        let setup = setup(true, UdpRelayMode::Native).await?;
+        let first = setup.first_reply().await?;
+        assert!((1.9..2.9).contains(&first), "{first} round trips");
+        for _ in 0..3 {
+            setup.disconnect(true).await;
+            let later = setup.first_reply().await?;
+            assert!((0.9..1.9).contains(&later), "{later} round trips");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn early_udp_gets_its_reply_after_one_round_trip() -> Result<()> {
+        for mode in [UdpRelayMode::Native, UdpRelayMode::Quic] {
+            let setup = setup(true, mode).await?;
+            setup.first_reply().await?;
+            setup.disconnect(true).await;
+            let start = Instant::now();
+            let mut udp = setup.out.associate(setup.flow.clone()).await?.unwrap();
+            udp.send(b"query".to_vec()).await?;
+            assert_eq!(udp.recv().await?, b"query");
+            assert!(start.elapsed() < RTT * 19 / 10, "{:?}", start.elapsed());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refused_early_data_arrives_once_after_the_handshake() -> Result<()> {
+        for mode in [UdpRelayMode::Native, UdpRelayMode::Quic] {
+            let setup = setup(true, mode).await?;
+            setup.first_reply().await?;
+            setup.disconnect(true).await;
+            setup.replace_server().await;
+
+            let mut udp = setup.out.associate(setup.flow.clone()).await?.unwrap();
+            udp.send(b"query".to_vec()).await?;
+            // More than may leave early, with reader and writer in tasks of their own.
+            let stream = setup.out.connect(setup.flow.clone()).await?;
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+            let expected = data.clone();
+            let write = tokio::spawn(async move {
+                writer.write_all(&data).await?;
+                writer.shutdown().await
+            });
+            let mut got = Vec::new();
+            tokio::time::timeout(Duration::from_secs(20), reader.read_to_end(&mut got)).await??;
+            write.await??;
+            assert!(got == expected, "{} bytes", got.len());
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), udp.recv()).await??,
+                b"query"
+            );
+            // And the new server gives tickets as well.
+            setup.disconnect(true).await;
+            let later = setup.first_reply().await?;
+            assert!(later < 1.9, "{later} round trips");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_ticket_that_the_server_does_not_know_only_costs_time() -> Result<()> {
+        let setup = setup(true, UdpRelayMode::Native).await?;
+        setup.first_reply().await?;
+        setup.disconnect(true).await;
+        *setup.out.ticket.lock() = Some([7; 32]);
+        let reply = setup.first_reply().await?;
+        assert!((1.9..2.9).contains(&reply), "{reply} round trips");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_server_without_the_extension_still_works() -> Result<()> {
+        let setup = setup(false, UdpRelayMode::Native).await?;
+        for _ in 0..2 {
+            setup.first_reply().await?;
+            tokio::time::sleep(RTT * 2).await;
+            let reused = setup.first_reply().await?;
+            assert!(reused < 1.9, "the connection stays: {reused} round trips");
+            assert!(setup.out.ticket.lock().is_none());
+            setup.disconnect(false).await;
+        }
+        Ok(())
+    }
 }

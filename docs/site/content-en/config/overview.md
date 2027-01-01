@@ -488,6 +488,8 @@ inbounds:                                       # Inbound listener list (at leas
   #   auth-timeout: 3s                          # Deadline for the client to complete authentication (default 3s)
   #   congestion-control: cubic                 # QUIC congestion controller: cubic (default) | bbr | new_reno
   #   zero-rtt-handshake: false                 # Allow QUIC 0-RTT handshakes (default false)
+  #   ext:
+  #     send-earlydata: false                   # Accept data in the first packet (default false)
   #   heartbeat: 10s                            # TUIC heartbeat interval (default 10s)
   #   idle-timeout: 30s                         # QUIC connection idle close timeout (default 30s)
   #   # keep-alive-period: 10s                  # [optional] QUIC transport keep-alive interval (0 or omitted disables)
@@ -956,6 +958,8 @@ outbounds:                                      # Outbound node list (DIRECT and
   #   # udp-over-stream-version: 2              # [optional] Protocol version with udp-over-stream: true: 1 | 2 (default 2)
   #   congestion-control: cubic                 # QUIC congestion controller: cubic (default) | bbr | new_reno
   #   zero-rtt-handshake: false                 # Enable QUIC 0-RTT handshakes (default false)
+  #   ext:
+  #     send-earlydata: false                   # Send data in the first packet when reconnecting (default false)
   #   heartbeat: 10s                            # TUIC heartbeat interval (integer seconds or duration string, default 10s)
   #   idle-timeout: 30s                         # QUIC connection idle close timeout (default 30s)
   #   # keep-alive-period: 10s                  # [optional] QUIC transport keep-alive interval (0 or omitted disables)

@@ -38,6 +38,8 @@ inbounds:
     # auth-timeout: 3s                          # 必须在此时间内完成认证．默认：3s
     # congestion-control: cubic                 # cubic | bbr | new_reno．默认：cubic
     # zero-rtt-handshake: false                 # 使用 0-RTT．默认：false
+    # ext:                                      # 超出 TUIC 基本协议的参数．默认：无
+    #   send-earlydata: false                   # 接受首包中的数据．默认：false
     # heartbeat: 10s                            # 保活间隔．默认：10s
     # idle-timeout: 30s                         # 连接空闲多久后关闭．默认：30s
     # keep-alive-period: 0s                     # QUIC 传输层保活间隔（0 关闭）．默认：关闭
@@ -96,7 +98,11 @@ QUIC 拥塞控制算法．可选值为 `cubic`、`bbr` 和 `new_reno`，默认�
 
 **`zero-rtt-handshake`**: `boolean`
 
-是否使用 0-RTT 握手．默认为 `false`．可以省去一次往返，但首包数据可能被重放．
+是否允许客户端使用 QUIC 0-RTT．默认为 `false`．首包数据可能被重放．需要避免重放时使用 [`ext.send-earlydata`](#ext)．
+
+**`ext`**: [`object`](#ext)
+
+超出 TUIC 基本协议的参数．可选．
 
 **`heartbeat`**: `integer` | `string`
 
@@ -158,3 +164,16 @@ TLS ALPN 列表．可选，省略时不协商 ALPN．
 **`client-ca-file` / `client-ca`**: `string` / `字符串列表`
 
 用于校验客户端证书的 CA．可选，两者只能选择一项．设置后启用 mTLS．
+
+## `ext`
+
+```yaml
+ext:
+  send-earlydata: false                   # 接受首包中的数据．默认：false
+```
+
+超出 TUIC 基本协议的参数，只有 Calibox 支持．
+
+**`send-earlydata`**: `boolean`
+
+是否接受客户端随首包发送的数据．默认为 `false`．开启后，服务端向已认证的客户端发放一次性凭据，客户端下次连接时凭它立即通过认证．每份凭据和 TLS 会话都只能使用一次，录下的首包无法重放．凭据保存在内存中，服务端重启后失效，客户端会改为普通握手．其他 TUIC 客户端不受影响．

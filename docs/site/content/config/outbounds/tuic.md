@@ -35,6 +35,8 @@ outbounds:
     # udp-over-stream-version: 2                # udp-over-stream 协议版本：1 | 2．默认：2
     # congestion-control: cubic                 # cubic | bbr | new_reno．默认：cubic
     # zero-rtt-handshake: false                 # 使用 0-RTT．默认：false
+    # ext:                                      # 超出 TUIC 基本协议的参数．默认：无
+    #   send-earlydata: false                   # 重连时随首包发送数据．默认：false
     # heartbeat: 10s                            # 保活间隔．默认：10s
     # idle-timeout: 30s                         # 连接空闲多久后关闭．默认：30s
     # keep-alive-period: 0s                     # QUIC 传输层保活间隔（0 关闭）．默认：关闭
@@ -135,7 +137,11 @@ QUIC 拥塞控制算法．可选值为 `cubic`、`bbr` 和 `new_reno`，默认�
 
 **`zero-rtt-handshake`**: `boolean`
 
-是否使用 0-RTT 握手．默认为 `false`．可以省去一次往返，但首包数据可能被重放．
+为兼容其他 TUIC 客户端的配置而保留．默认为 `false`．TUIC 的认证依赖握手结果，单独开启并不会缩短首次响应的时间．需要 0-RTT 时使用 [`ext.send-earlydata`](#ext)．
+
+**`ext`**: [`object`](#ext)
+
+超出 TUIC 基本协议的参数．可选．
 
 **`heartbeat`**: `integer` | `string`
 
@@ -211,3 +217,16 @@ mTLS 客户端证书和私钥的文件路径．可选，两者必须同时配置
 **`ech-config`**: `string`
 
 Base64 编码的 ECHConfigList．可选．
+
+## `ext`
+
+```yaml
+ext:
+  send-earlydata: false                   # 重连时随首包发送数据．默认：false
+```
+
+超出 TUIC 基本协议的参数，只有 Calibox 支持．
+
+**`send-earlydata`**: `boolean`
+
+重新连接时是否随首包发送认证和数据．默认为 `false`．需要服务端也开启．第一次连接仍是普通握手，之后的连接约一次往返即可收到首次响应．服务端拒绝时，数据会在握手后自动重发．服务端不支持时按普通 TUIC 工作．

@@ -1,9 +1,11 @@
 //! TUIC v5 outbound client implementing `calibox_transport::Handler`.
 
 use crate::config::{Proxy, QuicTuning, UdpRelayMode, build_client_tls, build_transport_config};
+use crate::early::{self, Early, TICKET_LEN, Ticket};
 use crate::protocol::{
-    Address, Defragmenter, PacketFrame, derive_auth_token, encode_authenticate, encode_connect,
-    encode_dissociate, encode_heartbeat, fragment_packet,
+    Address, CMD_EARLY_AUTHENTICATE, CMD_TICKET, Defragmenter, PacketFrame, VERSION,
+    derive_auth_token, encode_authenticate, encode_connect, encode_dissociate, encode_heartbeat,
+    fragment_packet,
 };
 use crate::tunnel::TunnelUdpSocket;
 use crate::uot::{UotDatagram, v1_target, v2_target};
@@ -81,6 +83,8 @@ struct ClientSession {
     next_pkt_id: AtomicU16,
     udp_senders: Arc<parking_lot::Mutex<HashMap<u16, mpsc::Sender<UdpPacketMsg>>>>,
     tasks: Vec<JoinHandle<()>>,
+    /// If the connection began with a ticket.
+    early: Option<Arc<Early>>,
 }
 
 pub(crate) fn alloc_unique_assoc_id<V>(next: &AtomicU16, active: &HashMap<u16, V>) -> Result<u16> {
@@ -135,6 +139,8 @@ pub struct Outbound {
     client_crypto: Arc<quinn::crypto::rustls::QuicClientConfig>,
     transport_cfg: Arc<quinn::TransportConfig>,
     dial_lock: Mutex<()>,
+    /// For the next connection, with `ext.send-earlydata`.
+    pub(crate) ticket: Arc<parking_lot::Mutex<Option<Ticket>>>,
     active_session: parking_lot::Mutex<Option<Arc<ClientSession>>>,
 }
 
@@ -142,7 +148,7 @@ impl Outbound {
     pub fn new(config: Proxy) -> Result<Self> {
         config.check()?;
         let uuid = config.parsed_uuid()?;
-        let client_crypto = Arc::new(build_client_tls(&config.tls, config.zero_rtt_handshake)?);
+        let client_crypto = Arc::new(build_client_tls(&config.tls, config.ext.send_earlydata)?);
         let transport_cfg = Arc::new(build_transport_config(&QuicTuning::from_proxy(&config))?);
         Ok(Self {
             config,
@@ -151,6 +157,7 @@ impl Outbound {
             client_crypto,
             transport_cfg,
             dial_lock: Mutex::new(()),
+            ticket: Arc::default(),
             active_session: parking_lot::Mutex::new(None),
         })
     }
@@ -236,36 +243,57 @@ impl Outbound {
             .connect_with(client_cfg, remote_addr, &sni)
             .with_context(|| format!("tuic connect to {remote_addr} (sni={sni})"))?;
 
-        let (conn, _zero_rtt_accepted) = if self.config.zero_rtt_handshake {
-            match connecting.into_0rtt() {
-                Ok((conn, zero_rtt_accepted)) => {
-                    let token = derive_auth_token(&conn, &self.uuid, &self.config.password)?;
-                    send_authenticate_frame(&conn, &self.uuid, &token).await?;
-                    let accepted = zero_rtt_accepted.await;
+        let ticket = self.ticket.lock().take();
+        let connecting = match ticket {
+            Some(ticket) => match connecting.into_0rtt() {
+                Ok((conn, accepted)) => Ok((conn, accepted, ticket)),
+                Err(connecting) => Err(connecting),
+            },
+            None => Err(connecting),
+        };
+        let mut tasks = Vec::new();
+        let (conn, early) = match connecting {
+            Ok((conn, accepted, ticket)) => {
+                let mut frame = vec![VERSION, CMD_EARLY_AUTHENTICATE];
+                frame.extend_from_slice(&ticket);
+                send_uni(&conn, &frame).await?;
+                let early = Arc::new(Early::new());
+                let (login, sent) = (self.login(conn.clone()), early.clone());
+                tasks.push(tokio::spawn(async move {
+                    let accepted = accepted.await;
                     if !accepted {
-                        let token_1rtt =
-                            derive_auth_token(&conn, &self.uuid, &self.config.password)?;
-                        send_authenticate_frame(&conn, &self.uuid, &token_1rtt).await?;
+                        sent.refused().await;
                     }
-                    (conn, accepted)
-                }
-                Err(connecting) => {
-                    let conn = connecting.await.context("tuic quic handshake failed")?;
-                    let token = derive_auth_token(&conn, &self.uuid, &self.config.password)?;
-                    send_authenticate_frame(&conn, &self.uuid, &token).await?;
-                    (conn, false)
-                }
+                    if let Err(error) = login.authenticate().await {
+                        tracing::debug!(%error, "tuic authentication after early data failed");
+                        login.conn.close(0u32.into(), b"");
+                        return;
+                    }
+                    let packets = sent.settle(accepted).await;
+                    if !accepted {
+                        for (id, (assoc, target, mode, data)) in packets.into_iter().enumerate() {
+                            // The numbers of the session start at 1 and may be in use by now.
+                            let id = u16::MAX - id as u16;
+                            let _ = send_packet(&login.conn, assoc, id, &target, mode, data).await;
+                        }
+                    }
+                    login.ask_for_ticket().await;
+                }));
+                (conn, Some(early))
             }
-        } else {
-            let conn = connecting.await.context("tuic quic handshake failed")?;
-            let token = derive_auth_token(&conn, &self.uuid, &self.config.password)?;
-            send_authenticate_frame(&conn, &self.uuid, &token).await?;
-            (conn, false)
+            Err(connecting) => {
+                let conn = connecting.await.context("tuic quic handshake failed")?;
+                let login = self.login(conn.clone());
+                login.authenticate().await?;
+                if self.config.ext.send_earlydata {
+                    tasks.push(tokio::spawn(async move { login.ask_for_ticket().await }));
+                }
+                (conn, None)
+            }
         };
 
         let udp_senders: Arc<parking_lot::Mutex<HashMap<u16, mpsc::Sender<UdpPacketMsg>>>> =
             Arc::new(parking_lot::Mutex::new(HashMap::new()));
-        let mut tasks = Vec::new();
 
         // Spawn datagram receiver (handles native UDP replies and ignores heartbeats).
         {
@@ -375,7 +403,17 @@ impl Outbound {
             next_pkt_id: AtomicU16::new(1),
             udp_senders,
             tasks,
+            early,
         }))
+    }
+
+    fn login(&self, conn: quinn::Connection) -> Login {
+        Login {
+            conn,
+            uuid: self.uuid,
+            password: self.config.password.clone(),
+            ticket: self.ticket.clone(),
+        }
     }
 
     async fn resolve_server_addr(&self) -> Result<SocketAddr> {
@@ -401,12 +439,28 @@ impl Outbound {
         session: &ClientSession,
         target: &Target,
     ) -> Result<Stream> {
+        let header = encode_connect(&Address::from_target(target))?;
+        if let Some(early) = &session.early {
+            if let Some(_sending) = early.begin().await {
+                let open = async {
+                    let (mut send, recv) = session.conn.open_bi().await?;
+                    send.write_all(&header).await?;
+                    anyhow::Ok((send, recv))
+                };
+                // It fails if the server has just refused the early data.
+                if let Ok(halves) = open.await {
+                    let conn = session.conn.clone();
+                    let stream = early::Stream::new(conn, early.clone(), halves, header);
+                    return Ok(Box::new(stream));
+                }
+            }
+            early.settled().await?;
+        }
         let (mut send, recv) = session
             .conn
             .open_bi()
             .await
             .context("tuic open_bi for connect")?;
-        let header = encode_connect(&Address::from_target(target))?;
         send.write_all(&header)
             .await
             .context("tuic write connect header")?;
@@ -414,20 +468,40 @@ impl Outbound {
     }
 }
 
-async fn send_authenticate_frame(
-    conn: &quinn::Connection,
-    uuid: &Uuid,
-    token: &[u8; 32],
-) -> Result<()> {
-    let frame = encode_authenticate(uuid, token);
-    let mut uni = conn
-        .open_uni()
-        .await
-        .context("tuic open_uni for authenticate")?;
-    uni.write_all(&frame)
-        .await
-        .context("tuic write authenticate frame")?;
-    uni.finish().context("tuic finish authenticate stream")?;
+/// What a connection needs once its handshake is done.
+struct Login {
+    conn: quinn::Connection,
+    uuid: Uuid,
+    password: String,
+    ticket: Arc<parking_lot::Mutex<Option<Ticket>>>,
+}
+
+impl Login {
+    async fn authenticate(&self) -> Result<()> {
+        let token = derive_auth_token(&self.conn, &self.uuid, &self.password)?;
+        send_uni(&self.conn, &encode_authenticate(&self.uuid, &token)).await
+    }
+
+    async fn ask_for_ticket(&self) {
+        let ask = async {
+            let (mut send, mut recv) = self.conn.open_bi().await?;
+            send.write_all(&[VERSION, CMD_TICKET]).await?;
+            send.finish()?;
+            let mut ticket = [0; TICKET_LEN];
+            recv.read_exact(&mut ticket).await?;
+            anyhow::Ok(ticket)
+        };
+        match ask.await {
+            Ok(ticket) => *self.ticket.lock() = Some(ticket),
+            Err(error) => tracing::debug!(%error, "no tuic ticket for early data"),
+        }
+    }
+}
+
+async fn send_uni(conn: &quinn::Connection, frame: &[u8]) -> Result<()> {
+    let mut uni = conn.open_uni().await.context("tuic open_uni")?;
+    uni.write_all(frame).await.context("tuic write uni")?;
+    uni.finish().context("tuic finish uni stream")?;
     Ok(())
 }
 
@@ -492,19 +566,35 @@ async fn send_udp_packet(
     mode: UdpRelayMode,
     payload: Vec<u8>,
 ) -> Result<()> {
-    let addr = Address::from_target(target);
     let pkt_id = session.alloc_pkt_id();
+    if let Some(early) = &session.early
+        && let Some(_sending) = early.begin().await
+    {
+        early.remember((assoc_id, target.clone(), mode, payload.clone()));
+        // It fails if the server has just refused the early data. Then the packet goes again.
+        let _ = send_packet(&session.conn, assoc_id, pkt_id, target, mode, payload).await;
+        return Ok(());
+    }
+    send_packet(&session.conn, assoc_id, pkt_id, target, mode, payload).await
+}
+
+async fn send_packet(
+    conn: &quinn::Connection,
+    assoc_id: u16,
+    pkt_id: u16,
+    target: &Target,
+    mode: UdpRelayMode,
+    payload: Vec<u8>,
+) -> Result<()> {
+    let addr = Address::from_target(target);
     match mode {
         UdpRelayMode::Native => {
-            let max_dgram = session
-                .conn
+            let max_dgram = conn
                 .max_datagram_size()
                 .unwrap_or(DEFAULT_MAX_DATAGRAM_SIZE);
             let frames = fragment_packet(assoc_id, pkt_id, &addr, &payload, max_dgram)?;
             for raw in frames {
-                session
-                    .conn
-                    .send_datagram(Bytes::from(raw))
+                conn.send_datagram(Bytes::from(raw))
                     .context("tuic send udp datagram")?;
             }
             Ok(())
@@ -519,16 +609,7 @@ async fn send_udp_packet(
                 payload,
             };
             let encoded = frame.encode()?;
-            let mut uni = session
-                .conn
-                .open_uni()
-                .await
-                .context("tuic open_uni for udp packet")?;
-            uni.write_all(&encoded)
-                .await
-                .context("tuic write udp packet uni stream")?;
-            uni.finish().context("tuic finish udp packet uni stream")?;
-            Ok(())
+            send_uni(conn, &encoded).await
         }
     }
 }
