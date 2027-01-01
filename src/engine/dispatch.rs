@@ -602,6 +602,7 @@ impl Dispatcher {
                 interface: flow.origin.ingress.interface.as_deref().map(str::to_owned),
                 dscp: flow.origin.ingress.dscp,
                 mark: flow.origin.ingress.mark,
+                label: flow.origin.ingress.label.as_deref().map(str::to_owned),
                 gid: None,
                 protocol: sniff_proto,
             },

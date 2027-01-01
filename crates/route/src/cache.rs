@@ -23,6 +23,7 @@ pub struct CacheKeyMask {
     pub dscp: bool,
     pub mark: bool,
     pub gid: bool,
+    pub label: bool,
     pub protocols: ProtocolSet,
 }
 
@@ -49,6 +50,7 @@ impl CacheKeyMask {
                 OriginTest::Dscp(_) => self.dscp = true,
                 OriginTest::Mark(_) => self.mark = true,
                 OriginTest::Gid(_) => self.gid = true,
+                OriginTest::Label(_) => self.label = true,
             },
             Predicate::Protocol(wanted) => self.protocols = self.protocols | *wanted,
             Predicate::Port { source, .. } => {
@@ -171,6 +173,7 @@ pub(crate) fn build_key(
             dscp: ctx.origin.dscp.filter(|_| mask.dscp),
             mark: ctx.origin.mark.or(owner.mark).filter(|_| mask.mark),
             gid: ctx.origin.gid.or(owner.gid).filter(|_| mask.gid),
+            label: ctx.origin.label.clone().filter(|_| mask.label),
             protocol: None,
         },
         detected: detected.looked_for & mask.protocols,

@@ -50,6 +50,7 @@ Put `LUA` after the ordinary rules, so that most connections do not run the scri
 | `network` | `tcp`, `udp` or `icmp` |
 | `inbound`, `in_port`, `in_interface` | Where it came in |
 | `user`, `user_id` | The user who logged in |
+| `in_mark` | The [mark](/docs/config/route/#request-marks) of a request to the HTTP proxy |
 | `protocol` | The detected protocol, such as `tls`. Needs the [`sniffer`](/docs/config/sniffer/) |
 | `uid`, `gid` | The user of a local program. Write the rule as `LUA,choose.lua,uid,proxy` |
 | `process_name`, `process_path` | The local program. Write the rule as `LUA,choose.lua,process,proxy` |

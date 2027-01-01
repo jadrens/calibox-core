@@ -1355,6 +1355,7 @@ route:                                          # Route rule list (first match f
   # - 'PROTOCOL,ssh/stun,default'               # [optional] Sniffed protocol match: tls | http | quic | ssh | dns | stun | dtls | bittorrent | rdp | smb | mqtt | postgres | wireguard | ntp (needs sniffer.enable)
   # - 'IN-USER,alice/bob,default'               # [optional] Inbound authenticated username match (global users[].name or inline username)
   # - 'IN-USER-ID,7/beta,default'               # [optional] Inbound global user users[].id match
+  # - 'IN-MARK,work/games,default'              # [optional] Match on the header X-Calibox-Mark of requests to the HTTP proxy (case-sensitive)
   # - 'NETWORK,UDP,default'                     # [optional] Transport protocol match: TCP | UDP | ICMP
   # - 'SRC-PORT,50000-51000,default'            # [optional] Client source port match (single values, inclusive ranges and / lists)
   # - 'DST-PORT,80/443/8000-8100,default'       # [optional] Destination port match

@@ -1,4 +1,4 @@
-use std::{convert::Infallible, net::IpAddr, time::Duration};
+use std::{convert::Infallible, net::IpAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -28,6 +28,10 @@ use crate::{Auth, HANDSHAKE, Session};
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONNECT_HEADER_BYTES: usize = 64 * 1024;
 
+/// Names a connection for the `IN-MARK` rules. Never sent on.
+pub(crate) const MARK: header::HeaderName = header::HeaderName::from_static("x-calibox-mark");
+const MAX_MARK_LEN: usize = 128;
+
 type Reply = Response<Either<Empty<Bytes>, Incoming>>;
 
 fn status(code: StatusCode) -> Reply {
@@ -48,6 +52,24 @@ fn authenticated(headers: &HeaderMap, auth: &Auth) -> bool {
         .is_some_and(|(scheme, token)| {
             scheme.eq_ignore_ascii_case("basic") && token.trim() == credentials(auth)
         })
+}
+
+/// Takes the mark out of the request. One that no rule could match is an error, because the
+/// connection would silently go somewhere else.
+fn take_mark(headers: &mut HeaderMap) -> Result<Option<Arc<str>>> {
+    let mut values = headers.get_all(MARK).iter();
+    let mark = match (values.next(), values.next()) {
+        (None, _) => return Ok(None),
+        (Some(value), None) => value.to_str()?.trim(),
+        _ => anyhow::bail!("more than one mark"),
+    };
+    ensure!(
+        !mark.is_empty() && mark.len() <= MAX_MARK_LEN && !mark.contains(['/', ',']),
+        "invalid mark"
+    );
+    let mark = mark.into();
+    headers.remove(MARK);
+    Ok(Some(mark))
 }
 
 fn is_upgrade_request(headers: &HeaderMap) -> bool {
@@ -163,6 +185,10 @@ async fn forward(mut req: Request<Incoming>, mut session: Session) -> Result<Rep
         );
         return Ok(reply);
     }
+    let Ok(mark) = take_mark(req.headers_mut()) else {
+        return Ok(status(StatusCode::BAD_REQUEST));
+    };
+    session.label = mark;
     let Ok((destination, keep_upgrade)) = target(&mut req) else {
         return Ok(status(StatusCode::BAD_REQUEST));
     };

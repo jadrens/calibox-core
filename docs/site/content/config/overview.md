@@ -1357,6 +1357,7 @@ route:                                          # 路由规则列表（从上到
   # - 'PROTOCOL,ssh/stun,default'               # [可选] 嗅探协议匹配：tls | http | quic | ssh | dns | stun | dtls | bittorrent | rdp | smb | mqtt | postgres | wireguard | ntp（需 sniffer.enable）
   # - 'IN-USER,alice/bob,default'               # [可选] 入站认证用户名匹配（全局 users[].name 或内联 username）
   # - 'IN-USER-ID,7/beta,default'               # [可选] 入站全局用户 users[].id 匹配
+  # - 'IN-MARK,work/games,default'              # [可选] HTTP 代理请求头 X-Calibox-Mark 匹配（区分大小写）
   # - 'NETWORK,UDP,default'                     # [可选] 传输层协议匹配：TCP | UDP | ICMP
   # - 'SRC-PORT,50000-51000,default'            # [可选] 客户端源端口匹配（支持单值、闭区间与 / 列表）
   # - 'DST-PORT,80/443/8000-8100,default'       # [可选] 目标端口匹配

@@ -142,7 +142,7 @@ impl Scripts {
     ) -> Result<Option<String>> {
         let _guard = self.call_lock.lock().unwrap_or_else(|e| e.into_inner());
         let ctx = flow.ctx;
-        let metadata = self.lua.create_table_with_capacity(0, 19)?;
+        let metadata = self.lua.create_table_with_capacity(0, 20)?;
         metadata.set("host", flow.host)?;
         metadata.set("ip", flow.ip.map(|ip| ip.to_string()))?;
         metadata.set("port", ctx.port)?;
@@ -157,6 +157,7 @@ impl Scripts {
         metadata.set("in_port", ctx.origin.port)?;
         metadata.set("in_interface", ctx.origin.interface.as_deref())?;
         metadata.set("dscp", ctx.origin.dscp)?;
+        metadata.set("in_mark", ctx.origin.label.as_deref())?;
         metadata.set("fwmark", ctx.origin.mark.or(flow.owner.mark))?;
         metadata.set("protocol", flow.protocol.first().map(Protocol::as_str))?;
         metadata.set("process_name", flow.owner.name.as_deref())?;

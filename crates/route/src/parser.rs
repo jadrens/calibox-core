@@ -248,6 +248,7 @@ impl<'a> Parser<'a> {
                 ensure!(names.iter().all(|s| !s.is_empty()), "empty inbound name");
                 Predicate::Inbound(names)
             }
+            "IN-MARK" => Predicate::Origin(OriginTest::Label(names(value)?)),
             "IN-USER" => {
                 let users: Vec<_> = value.split('/').map(|s| s.trim().to_owned()).collect();
                 ensure!(users.iter().all(|s| !s.is_empty()), "empty inbound user");
