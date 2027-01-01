@@ -58,6 +58,8 @@ inbounds:
     # report-interval: 0                        # Scorecard log interval in seconds (0 = off)
     # carry-listen: '0.0.0.0:15443'             # Carry-relay UDP ingress address (requires carry-password)
     # carry-password: '<carry-password>'        # Carry-relay shared password
+    # ext:                                      # Settings beyond the Tsubasa protocol. Default: none
+    #   send-earlydata: false                   # Give out one-time tickets and accept data in the first packet. Default: false
 ```
 
 A Tsubasa v2 inbound (experimental; only in packages with `-noncommercial` in the name and builds compiled with `--features tsubasa`, not for commercial use). The server automatically detects whether each client speaks plain, obfuscated, QUIC mimicry, or FakeTCP TLS 1.3 record mimicry and answers in the same framing.
@@ -153,3 +155,20 @@ Stream idle timeout in seconds (default `120`) and periodic scorecard log interv
 **`carry-listen` / `carry-password`**: `string`
 
 UDP ingress address (`IP:port`) and outer password for multi-hop carry-relay chains. Both must be set together.
+
+**`ext`**: [`object`](#ext)
+
+Settings beyond the Tsubasa protocol. Optional.
+
+## `ext`
+
+```yaml
+ext:
+  send-earlydata: false                   # Give out one-time tickets and accept data in the first packet. Default: false
+```
+
+Settings beyond the Tsubasa protocol, which the official Tsubasa does not support. Both ends must enable them. If only one does, the connection works as normal Tsubasa.
+
+**`send-earlydata`**: `boolean`
+
+Whether to accept data that clients send in the first packet. Default: `false`. When enabled, the server gives clients one-time tickets over sessions that are up. With one, the next connection needs no handshake, and its first packet can carry data. Each ticket is good for one session, so recorded packets cannot be replayed. Tickets are kept only in memory, for up to 24 hours, and are lost when the server restarts.
