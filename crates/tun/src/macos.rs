@@ -19,7 +19,10 @@ use tun_rs::{AsyncDevice, DeviceBuilder};
 use crate::{Config, Stack, lan, outbound::OutboundInterfaces, stack::PacketDevice};
 
 const NETWORKSETUP: &str = "/usr/sbin/networksetup";
-const DNS_BACKUP_PATH: &str = "/tmp/calibox-tun-dns-backup.json";
+const ROUTE: &str = "/sbin/route";
+const IFCONFIG: &str = "/sbin/ifconfig";
+/// Only root can write here, unlike `/tmp`, and it outlives a restart, just as the DNS settings do.
+const DNS_BACKUP_PATH: &str = "/var/db/calibox-tun-dns-backup.json";
 
 impl PacketDevice for &AsyncDevice {
     const LOCAL: bool = true;
@@ -151,7 +154,7 @@ pub(crate) async fn open(config: &Config) -> Result<(AsyncDevice, String)> {
     })?;
     let ifname = device.name()?;
     for v4 in extra_v4 {
-        let status = Command::new("ifconfig")
+        let status = Command::new(IFCONFIG)
             .args([
                 &ifname,
                 "inet",
@@ -167,7 +170,7 @@ pub(crate) async fn open(config: &Config) -> Result<(AsyncDevice, String)> {
 }
 
 fn run_route_output(args: &[String]) -> Result<std::process::Output> {
-    Command::new("route")
+    Command::new(ROUTE)
         .args(args)
         .output()
         .context("failed to execute macOS route command")
@@ -558,7 +561,7 @@ fn default_route_info(ipv6: bool, exclude_ifname: &str) -> Result<DefaultRouteIn
     .into_iter()
     .map(String::from)
     .collect();
-    let output = Command::new("route").args(&args).output()?;
+    let output = Command::new(ROUTE).args(&args).output()?;
     if !output.status.success() {
         return Ok(DefaultRouteInfo {
             gateway: None,
