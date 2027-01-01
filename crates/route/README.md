@@ -52,7 +52,7 @@ fn main() -> anyhow::Result<()> {
 | --- | --- |
 | 域名 | `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`DOMAIN-REGEX`、`DOMAIN-WILDCARD`（`*`、`?`）。忽略 ASCII 大小写和末尾的点，后缀匹配根域名及其子域名 |
 | 地址 | `DST-IP-CIDR`、`DST-IP-CIDR6`、`SRC-IP-CIDR`、`SRC-IP-CIDR6`，如 `DST-IP-CIDR6,2001:db8::/32,lab,no-resolve`；`IP-SUFFIX`、`SRC-IP-SUFFIX`、`IP-VERSION`、`IP-ASN`、`SRC-IP-ASN` |
-| 连接来源 | `IN-PORT`、`IN-INTERFACE`、`DSCP`、`FWMARK`、`GID`、`PROTOCOL`，取自 `Context::origin`，未知时不命中 |
+| 连接来源 | `IN-PORT`、`IN-INTERFACE`、`DSCP`、`FWMARK`、`GID`、`PROTOCOL`、`IN-MARK`（HTTP 代理请求头 `X-Calibox-Mark` 的值，区分大小写），取自 `Context::origin`，未知时不命中 |
 | 子规则 | `SUB-RULE,(IN-USER,alice),rules/alice.yaml`。文件中为完整规则，全部未命中时继续向下匹配 |
 | 套接字 UID | `UID,1000/2000-2005,web`。十进制 `u32`，闭区间，斜杠分隔。Android 使用包含用户编号的完整 UID |
 | 进程 | `PROCESS-NAME`、`PROCESS-PATH`、`PROCESS-NAME-REGEX`、`PROCESS-PATH-REGEX`，例如 `PROCESS-NAME,firefox,web` |

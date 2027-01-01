@@ -132,6 +132,8 @@ pub struct Origin {
     pub interface: Option<String>,
     pub dscp: Option<u8>,
     pub mark: Option<u32>,
+    /// The name in `X-Calibox-Mark` of a request to an HTTP proxy.
+    pub label: Option<String>,
     /// Group of the local process.
     pub gid: Option<u32>,
     /// Application protocol, if it is known before the rules are checked. See [`Step::Detect`].

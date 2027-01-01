@@ -501,6 +501,53 @@ fn lua_load_failures_are_rejected() {
 }
 
 #[test]
+fn marks_of_requests() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("mark.lua"),
+        "return function(f) return f.in_mark == 'script' end",
+    )
+    .unwrap();
+    assert!(Router::new(&["IN-MARK,a/,vip".into()], dir.path()).is_err());
+    let perf = calibox_route::RoutePerf {
+        route_cache_max: 64,
+        ..Default::default()
+    };
+    let marked = |label: Option<&str>| Context {
+        origin: calibox_route::Origin {
+            label: label.map(str::to_owned),
+            ..Default::default()
+        },
+        ..context("example.test")
+    };
+    let mut rules = vec![
+        "IN-MARK,work/dev tools,office".to_owned(),
+        "NOT,((IN-MARK,games)),other".to_owned(),
+        "MATCH,games".to_owned(),
+    ];
+    let r = Router::new_with_perf(&rules, dir.path(), perf).unwrap();
+    // Twice, because the second one comes from the cache.
+    for _ in 0..2 {
+        for (label, expected) in [
+            (Some("work"), "office"),
+            (Some("dev tools"), "office"),
+            (Some("Work"), "other"),
+            (Some("games"), "games"),
+            (None, "other"),
+        ] {
+            assert_eq!(r.select(&marked(label)).as_deref(), Some(expected));
+        }
+    }
+    rules.insert(0, "LUA,mark.lua,scripted".to_owned());
+    let r = Router::new(&rules, dir.path()).unwrap();
+    assert_eq!(
+        r.select(&marked(Some("script"))).as_deref(),
+        Some("scripted")
+    );
+    assert_eq!(r.select(&marked(None)).as_deref(), Some("other"));
+}
+
+#[test]
 fn inbound_user_and_user_id_rules_and_lua() {
     let dir = tempdir().unwrap();
     fs::write(

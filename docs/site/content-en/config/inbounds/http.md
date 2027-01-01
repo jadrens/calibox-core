@@ -17,7 +17,7 @@ inbounds:
     <!-- quote: yaml-users -->
 ```
 
-An HTTP/1.1 and `CONNECT` proxy. TCP only. It returns `407` when authentication fails and `502` when dialing fails. It never falls back to a direct connection. For the protocol, see [HTTP](/docs/protocols/http/).
+An HTTP/1.1 and `CONNECT` proxy. TCP only. Requests can be [marked](/docs/config/route/#request-marks) with `X-Calibox-Mark` for the rules. It returns `407` when authentication fails and `502` when dialing fails. It never falls back to a direct connection. For the protocol, see [HTTP](/docs/protocols/http/).
 
 **`name`**: `string`
 

@@ -50,6 +50,7 @@ route:
 | `network` | `tcp`、`udp` 或 `icmp` |
 | `inbound`、`in_port`、`in_interface` | 从哪里进入 |
 | `user`、`user_id` | 已认证的用户 |
+| `in_mark` | HTTP 代理请求中的[标记](/docs/config/route/#qing-qiu-biao-ji) |
 | `protocol` | 识别出的协议，如 `tls`．需要开启 [`sniffer`](/docs/config/sniffer/) |
 | `uid`、`gid` | 本机程序的用户．规则写成 `LUA,choose.lua,uid,proxy` |
 | `process_name`、`process_path` | 本机的程序．规则写成 `LUA,choose.lua,process,proxy` |

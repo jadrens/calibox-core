@@ -243,6 +243,7 @@ pub(crate) enum OriginTest {
     Dscp(Vec<RangeInclusive<u8>>),
     Mark(Vec<RangeInclusive<u32>>),
     Gid(Vec<RangeInclusive<u32>>),
+    Label(Vec<String>),
 }
 
 impl OriginTest {
@@ -265,6 +266,7 @@ impl OriginTest {
             Self::Dscp(ranges) => within(ranges, origin.dscp),
             Self::Mark(ranges) => within(ranges, origin.mark.or(owner.mark)),
             Self::Gid(ranges) => within(ranges, origin.gid.or(owner.gid)),
+            Self::Label(names) => origin.label.as_ref().is_some_and(|l| names.contains(l)),
         }
     }
 }

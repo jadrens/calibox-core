@@ -25,6 +25,7 @@ route:
   - 'IN-NAME,local-http/local-socks,default'                 # Name of the inbound
   - 'IN-USER,alice/bob,default'                              # Name of the authenticated user
   - 'IN-USER-ID,7/beta,default'                              # users[].id of the authenticated user
+  - 'IN-MARK,work/games,default'                            # Value of the header X-Calibox-Mark for the HTTP proxy
   - 'IN-INTERFACE,br-lan/eth0,default'                       # Interface the connection arrived on
   - 'DSCP,46/8-10,default'                                   # 0-63, first packet
   - 'DOMAIN,api.example.org,default,p100:l100MiB2'           # Exact domain. The end is optional: weight and rate limit
@@ -93,6 +94,7 @@ The format is `TYPE,PAYLOAD,TARGET[,options]`. `MATCH` has no payload. Sub-rules
 | `NETWORK` | `NETWORK,UDP,proxy` | `TCP` / `UDP` / `ICMP` |
 | `IN-NAME` | `IN-NAME,local-http/local-socks,proxy` | List of inbound names |
 | `IN-USER` / `IN-USER-ID` | `IN-USER,alice/bob,vip` | Authenticated username / global `users[].id` |
+| `IN-MARK` | `IN-MARK,work/games,proxy` | Mark that a program wrote in its request to the HTTP proxy. See [Request marks](#request-marks) |
 | `UID` | `UID,1000/2000-2005,proxy` | Socket UID |
 | `GID` | `GID,1000/2000-2005,proxy` | Group of the local process |
 | `PROCESS-NAME` / `PROCESS-PATH` | `PROCESS-NAME,curl,proxy` | Process name (package name on Android) / path |
@@ -253,6 +255,25 @@ calibox can only read what the client sends before the server is connected. If t
 
 If the server speaks first, no protocol is recognized. The connection waits about `10` ms on the [ports where this is usual](/docs/config/perf/#perf-route), and `sniffer.timeout` (`100` ms by default) on any other port. To avoid the wait, decide these connections with an earlier rule, such as `DST-PORT,21/25/3306,DIRECT`.
 
+## Request Marks
+
+A program can add the header `X-Calibox-Mark` to its requests to the HTTP proxy, and `IN-MARK` rules choose the outbound by it. This way, connections of the same program can use different outbounds:
+
+```bash
+curl -x http://127.0.0.1:17890 --proxy-header 'X-Calibox-Mark: work' https://example.org
+```
+
+```yaml
+route:
+  - 'IN-MARK,work,office'
+```
+
+- It works for HTTP proxy requests, including `CONNECT`, to `http`, `https` and `mixed` inbounds. SOCKS5 has no headers, so it has no marks.
+- A mark is a name. It is case-sensitive, has at most `128` bytes, and cannot contain `/` or `,`. The reply to an invalid or repeated mark is `400`.
+- The core removes the header, so the destination does not see it.
+- Plain HTTP needs the header in each request. For `https://` sites, the headers of the request are encrypted, so the mark belongs in the `CONNECT` request, as with `--proxy-header` of curl.
+- Every program that can use the inbound can write any mark. Do not use it to restrict access; use `IN-USER` for that.
+
 ## ASN Database
 
 `IP-ASN` reads `ASN.mmdb`, `GeoLite2-ASN.mmdb` or `GeoIP2-ASN.mmdb` from `data-dir`. The formats of MaxMind and IPinfo are supported. The file is only needed if there is such a rule; if it is missing then, the core downloads `ASN.mmdb`. The source and scheduled updates are set in [`config.updates.asn`](/docs/config/config/#config-updates). [`perf.route.load-asndata`](/docs/config/perf/#perf-route) sets when it is loaded.
@@ -273,7 +294,7 @@ return function(f)
 end
 ```
 
-Script paths are relative to `data-dir` and cannot point outside it. The input table `f` contains `host`, `ip`, `port`, `source_ip`, `source_port`, `inbound`, `user`, `user_id` and `network`. The fields `uid`, `gid`, `process_name`, `process_path`, `in_port`, `in_interface`, `dscp`, `fwmark` and `protocol` are `nil` if unknown.
+Script paths are relative to `data-dir` and cannot point outside it. The input table `f` contains `host`, `ip`, `port`, `source_ip`, `source_port`, `inbound`, `user`, `user_id` and `network`. The fields `uid`, `gid`, `process_name`, `process_path`, `in_port`, `in_interface`, `in_mark`, `dscp`, `fwmark` and `protocol` are `nil` if unknown.
 
 Scripts run in a sandbox, implemented in `crates/route/src/lua.rs`:
 
