@@ -7,12 +7,15 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll, Waker, ready},
 };
 
 use quinn::{ReadError, RecvStream, SendStream, WriteError};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
+    sync::{RwLock, watch},
+};
 
 use crate::{
     client::{Session, State},
@@ -23,7 +26,31 @@ use crate::{
 pub const MAX_REPLAY: usize = 64 * 1024;
 
 type Streams = (SendStream, RecvStream);
+type Slot = Arc<Mutex<Option<Streams>>>;
 type Recovery = Pin<Box<dyn Future<Output = io::Result<Streams>> + Send>>;
+
+/// The streams that were opened on a connection before its handshake was done.
+#[derive(Default)]
+pub(crate) struct Early {
+    /// Held for reading while one is being opened.
+    opening: RwLock<()>,
+    streams: Mutex<Vec<Weak<Mutex<Option<Streams>>>>>,
+}
+
+impl Early {
+    /// Lets go of all of them. Streams are numbered from the start again after a refusal, and
+    /// quinn forgets who waits for a new stream when an old one with its number is dropped. So
+    /// this has to happen before the first new one is opened.
+    pub(crate) async fn refused(&self, state: &watch::Sender<State>) {
+        let _opening = self.opening.write().await;
+        for stream in std::mem::take(&mut *self.streams.lock().unwrap()) {
+            if let Some(stream) = stream.upgrade() {
+                stream.lock().unwrap().take();
+            }
+        }
+        state.send_replace(State::Rejected);
+    }
+}
 
 pub enum Opened {
     Stream(Stream),
@@ -36,8 +63,8 @@ pub enum Opened {
 
 pub struct Stream {
     session: Arc<Session>,
-    send: SendStream,
-    recv: RecvStream,
+    /// Empty from a refusal until the recovery is done.
+    streams: Slot,
     /// Everything written so far, while the server may still reject it.
     replay: Option<Vec<u8>>,
     overflow: bool,
@@ -63,6 +90,10 @@ fn rejected(error: &io::Error) -> bool {
 }
 
 pub async fn open(session: &Arc<Session>, address: &str) -> anyhow::Result<Opened> {
+    let _opening = session.early.opening.read().await;
+    if !matches!(*session.state.borrow(), State::Early) {
+        return Ok(Opened::Rejected);
+    }
     let (mut send, recv) = session.conn.open_bi().await?;
     // The early authentication request holds stream 0. Stream numbers start
     // over when 0-RTT is rejected, and the server reads the first stream as
@@ -79,10 +110,12 @@ pub async fn open(session: &Arc<Session>, address: &str) -> anyhow::Result<Opene
         Err(WriteError::ZeroRttRejected) => return Ok(Opened::Rejected),
         Err(error) => return Err(error.into()),
     }
+    let streams = Arc::new(Mutex::new(Some((send, recv))));
+    let known = Arc::downgrade(&streams);
+    session.early.streams.lock().unwrap().push(known);
     Ok(Opened::Stream(Stream {
         session: session.clone(),
-        send,
-        recv,
+        streams,
         replay: Some(frame),
         overflow: false,
         finished: false,
@@ -144,6 +177,17 @@ impl Stream {
         Ok(())
     }
 
+    /// Polls one of the streams. One that is gone was refused.
+    fn with<T>(
+        &self,
+        poll: impl FnOnce(&mut Streams) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        match &mut *self.streams.lock().unwrap() {
+            Some(streams) => poll(streams),
+            None => Poll::Ready(Err(io::Error::other(WriteError::ZeroRttRejected))),
+        }
+    }
+
     fn poll_recovery(&mut self, cx: &mut Context<'_>, for_read: bool) -> Poll<io::Result<()>> {
         if let Some(recovery) = &mut self.recovery {
             match recovery.as_mut().poll(cx) {
@@ -167,7 +211,7 @@ impl Stream {
                     if let Some(waker) = other {
                         waker.wake();
                     }
-                    (self.send, self.recv) = result?;
+                    *self.streams.lock().unwrap() = Some(result?);
                     self.head = Some(Vec::new());
                 }
             }
@@ -185,7 +229,7 @@ impl AsyncWrite for Stream {
         loop {
             ready!(self.poll_recovery(cx, false))?;
             self.settle();
-            match ready!(AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)) {
+            match ready!(self.with(|(send, _)| AsyncWrite::poll_write(Pin::new(send), cx, buf))) {
                 Ok(len) => {
                     self.record(&buf[..len]);
                     return Poll::Ready(Ok(len));
@@ -197,13 +241,14 @@ impl AsyncWrite for Stream {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_recovery(cx, false))?;
-        Pin::new(&mut self.send).poll_flush(cx)
+        // Quinn sends on its own.
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             ready!(self.poll_recovery(cx, false))?;
-            match ready!(Pin::new(&mut self.send).poll_shutdown(cx)) {
+            match ready!(self.with(|(send, _)| Pin::new(send).poll_shutdown(cx))) {
                 Ok(()) => {
                     self.finished = true;
                     return Poll::Ready(Ok(()));
@@ -226,7 +271,7 @@ impl AsyncRead for Stream {
         loop {
             ready!(self.poll_recovery(cx, true))?;
             let before = buf.filled().len();
-            if let Err(error) = ready!(Pin::new(&mut self.recv).poll_read(cx, buf)) {
+            if let Err(error) = ready!(self.with(|(_, recv)| Pin::new(recv).poll_read(cx, buf))) {
                 self.recover(error)?;
                 continue;
             }
