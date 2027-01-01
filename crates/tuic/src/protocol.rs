@@ -17,6 +17,10 @@ pub const CMD_CONNECT: u8 = 0x01;
 pub const CMD_PACKET: u8 = 0x02;
 pub const CMD_DISSOCIATE: u8 = 0x03;
 pub const CMD_HEARTBEAT: u8 = 0x04;
+/// Extension, on a stream with an answer: asks for a ticket. See [`crate::early`].
+pub const CMD_TICKET: u8 = 0x40;
+/// Extension, on a stream of its own: authenticates with a ticket.
+pub const CMD_EARLY_AUTHENTICATE: u8 = 0x41;
 
 pub const ATYP_DOMAIN: u8 = 0x00;
 pub const ATYP_IPV4: u8 = 0x01;
