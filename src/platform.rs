@@ -123,6 +123,37 @@ pub enum Inspect {
 /// never match, and nothing is searched for them.
 pub const SOCKETS_HAVE_IDS: bool = !cfg!(windows);
 
+/// Handle keeping the desktop system proxy active until dropped.
+pub trait SystemProxy: Send {
+    fn refresh_handle(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl SystemProxy for calibox_linux::Guard {}
+
+#[cfg(windows)]
+impl SystemProxy for calibox_windows::Guard {}
+
+#[cfg(target_os = "macos")]
+struct MacosSystemProxy(std::sync::Arc<calibox_macos::Guard>);
+
+#[cfg(target_os = "macos")]
+impl SystemProxy for MacosSystemProxy {
+    fn refresh_handle(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+        let guard = self.0.clone();
+        Some(std::sync::Arc::new(move || guard.refresh()))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacosSystemProxy {
+    fn drop(&mut self) {
+        self.0.restore_and_close();
+    }
+}
+
 pub trait Platform: Send + Sync {
     fn system_hosts(&self) -> Result<String>;
     fn owner(
@@ -142,7 +173,7 @@ pub trait Platform: Send + Sync {
     ) -> Option<SocketOwner> {
         None
     }
-    fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>>;
+    fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn SystemProxy>>;
 }
 #[cfg(windows)]
 pub fn shutdown_signal() -> Result<impl std::future::Future<Output = ()>> {
@@ -220,7 +251,7 @@ impl Platform for Native {
             calibox_linux::socket_owner_quick(source, target?, network, inspect != Inspect::Nothing)
         })
     }
-    fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>> {
+    fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn SystemProxy>> {
         #[cfg(target_os = "linux")]
         return Ok(Box::new(calibox_linux::system_proxy(kind, address)?));
         #[cfg(target_os = "android")]
@@ -257,8 +288,10 @@ impl Platform for Native {
         calibox_macos::socket_owner_quick(source, target, network, inspect != Inspect::Nothing)
     }
 
-    fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>> {
-        Ok(Box::new(calibox_macos::system_proxy(kind, address)?))
+    fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn SystemProxy>> {
+        Ok(Box::new(MacosSystemProxy(std::sync::Arc::new(
+            calibox_macos::system_proxy(kind, address)?,
+        ))))
     }
 }
 
@@ -280,7 +313,7 @@ impl Platform for Native {
         calibox_windows::socket_owner(source, target, network)
     }
 
-    fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn Send>> {
+    fn system_proxy(&self, kind: &str, address: SocketAddr) -> Result<Box<dyn SystemProxy>> {
         Ok(Box::new(calibox_windows::system_proxy(kind, address)?))
     }
 }

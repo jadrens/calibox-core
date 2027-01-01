@@ -414,20 +414,131 @@ fn recover_stale_with(runner: &dyn Runner, data_dir: Option<&Path>) {
     let _ = recover_stale_file(runner, &backup_path(dir));
 }
 
+struct GuardState {
+    closed: bool,
+    previous: Vec<ServiceSnapshot>,
+}
+
 /// RAII guard restoring the previous macOS `networksetup` proxy settings on drop.
 pub struct Guard {
     runner: Box<dyn Runner>,
-    previous: Vec<ServiceSnapshot>,
+    enable_http: bool,
+    enable_socks: bool,
+    host: String,
+    port: String,
     backup_file: Option<PathBuf>,
+    state: Mutex<GuardState>,
 }
 
-impl Drop for Guard {
-    fn drop(&mut self) {
-        let remaining = restore_all(self.runner.as_ref(), &self.previous);
+fn apply_proxy_to_service(
+    runner: &dyn Runner,
+    snap: &ServiceSnapshot,
+    enable_http: bool,
+    enable_socks: bool,
+    host: &str,
+    port: &str,
+) -> Result<()> {
+    if enable_http {
+        runner.run(&["-setwebproxy", &snap.name, host, port])?;
+        runner.run(&["-setwebproxystate", &snap.name, "on"])?;
+        runner.run(&["-setsecurewebproxy", &snap.name, host, port])?;
+        runner.run(&["-setsecurewebproxystate", &snap.name, "on"])?;
+    }
+    if enable_socks {
+        runner.run(&["-setsocksfirewallproxy", &snap.name, host, port])?;
+        runner.run(&["-setsocksfirewallproxystate", &snap.name, "on"])?;
+    }
+    if snap.bypass_domains.is_empty() {
+        let mut args = Vec::with_capacity(2 + DEFAULT_BYPASS.len());
+        args.push("-setproxybypassdomains");
+        args.push(&snap.name);
+        args.extend_from_slice(DEFAULT_BYPASS);
+        runner.run(&args)?;
+    }
+    Ok(())
+}
+
+impl Guard {
+    /// Apply the active system proxy to any newly active macOS network services.
+    #[cfg(target_os = "macos")]
+    pub fn refresh(&self) {
+        self.refresh_with(&active_bsd_interfaces());
+    }
+
+    fn refresh_with(&self, active_devs: &HashSet<String>) {
+        let mut state = self.state.lock();
+        if state.closed {
+            return;
+        }
+        let Ok(services) = active_services_with(self.runner.as_ref(), active_devs) else {
+            return;
+        };
+        for svc in services {
+            if state.previous.iter().any(|s| s.name == svc.name) {
+                continue;
+            }
+            let snap = match snapshot_service(self.runner.as_ref(), &svc.name) {
+                Ok(snap) => snap,
+                Err(error) => {
+                    tracing::warn!(
+                        service = %svc.name,
+                        %error,
+                        "failed to snapshot macOS network service proxy"
+                    );
+                    continue;
+                }
+            };
+            state.previous.push(snap.clone());
+            if let Some(ref path) = self.backup_file
+                && let Err(error) = save_proxy_backup(path, &state.previous)
+            {
+                tracing::warn!(%error, "failed to update macOS system proxy backup file");
+                state.previous.pop();
+                continue;
+            }
+            if let Err(error) = apply_proxy_to_service(
+                self.runner.as_ref(),
+                &snap,
+                self.enable_http,
+                self.enable_socks,
+                &self.host,
+                &self.port,
+            ) {
+                tracing::warn!(
+                    service = %svc.name,
+                    %error,
+                    "failed to apply macOS system proxy to network service"
+                );
+                let _ = restore_snapshot(self.runner.as_ref(), &snap);
+                state.previous.pop();
+                if let Some(ref path) = self.backup_file {
+                    let _ = save_proxy_backup(path, &state.previous);
+                }
+            }
+        }
+    }
+
+    /// Synchronously restore all modified network services and mark this guard closed.
+    pub fn restore_and_close(&self) {
+        let snaps = {
+            let mut state = self.state.lock();
+            if state.closed {
+                return;
+            }
+            state.closed = true;
+            std::mem::take(&mut state.previous)
+        };
+        let remaining = restore_all(self.runner.as_ref(), &snaps);
         if let Some(ref path) = self.backup_file {
             let _ = save_proxy_backup(path, &remaining);
         }
         ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.restore_and_close();
     }
 }
 
@@ -483,26 +594,14 @@ fn enable_with(
         }
         let mut applied = Vec::new();
         for snap in &previous {
-            let step = (|| -> Result<()> {
-                if enable_http {
-                    runner.run(&["-setwebproxy", &snap.name, &host, &port])?;
-                    runner.run(&["-setwebproxystate", &snap.name, "on"])?;
-                    runner.run(&["-setsecurewebproxy", &snap.name, &host, &port])?;
-                    runner.run(&["-setsecurewebproxystate", &snap.name, "on"])?;
-                }
-                if enable_socks {
-                    runner.run(&["-setsocksfirewallproxy", &snap.name, &host, &port])?;
-                    runner.run(&["-setsocksfirewallproxystate", &snap.name, "on"])?;
-                }
-                if snap.bypass_domains.is_empty() {
-                    let mut args = Vec::with_capacity(2 + DEFAULT_BYPASS.len());
-                    args.push("-setproxybypassdomains");
-                    args.push(&snap.name);
-                    args.extend_from_slice(DEFAULT_BYPASS);
-                    runner.run(&args)?;
-                }
-                Ok(())
-            })();
+            let step = apply_proxy_to_service(
+                runner.as_ref(),
+                snap,
+                enable_http,
+                enable_socks,
+                &host,
+                &port,
+            );
             if let Err(err) = step {
                 applied.push(snap.clone());
                 let remaining = restore_all(runner.as_ref(), &applied);
@@ -515,8 +614,15 @@ fn enable_with(
         }
         Ok(Guard {
             runner,
-            previous,
+            enable_http,
+            enable_socks,
+            host,
+            port,
             backup_file,
+            state: Mutex::new(GuardState {
+                closed: false,
+                previous,
+            }),
         })
     })();
     if res.is_err() {
@@ -928,6 +1034,88 @@ mod tests {
         runner.fail_writes.store(false, Ordering::Release);
         recover_stale_with(&runner, Some(&dir));
         check_restored(&runner.services.lock()["Wi-Fi"]);
+        assert!(!backup.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_from_wifi_to_ethernet_applies_proxy_and_restores_both() {
+        let _serial = TEST_LOCK.lock();
+        let dir =
+            std::env::temp_dir().join(format!("calibox-macos-proxy-switch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let backup = backup_path(&dir);
+
+        let wifi_orig = ServiceSnapshot {
+            name: "Wi-Fi".into(),
+            web: ProxyState::default(),
+            secure_web: ProxyState::default(),
+            socks: ProxyState::default(),
+            bypass_domains: Vec::new(),
+        };
+        let eth_orig = ServiceSnapshot {
+            name: "Ethernet".into(),
+            web: ProxyState::default(),
+            secure_web: ProxyState::default(),
+            socks: ProxyState {
+                enabled: true,
+                server: "127.0.0.1".into(),
+                port: 1080,
+            },
+            bypass_domains: vec!["corp.internal".into()],
+        };
+
+        let runner =
+            StatefulProxyRunner::new(vec![wifi_orig.clone(), eth_orig.clone()], sample_order());
+
+        {
+            // Startup on Wi-Fi (`en1` active, Ethernet `en0` unplugged).
+            let guard = enable_with(
+                Box::new(runner.clone()),
+                &HashSet::from(["en1".to_owned()]),
+                "mixed",
+                "127.0.0.1:7890".parse().unwrap(),
+                Some(backup.clone()),
+            )
+            .unwrap();
+            assert!(runner.services.lock()["Wi-Fi"].web.enabled);
+            assert_eq!(runner.services.lock()["Wi-Fi"].web.port, 7890);
+            assert_eq!(runner.services.lock()["Ethernet"], eth_orig);
+
+            // Switch from Wi-Fi (`en1`) to Ethernet (`en0`).
+            guard.refresh_with(&HashSet::from(["en0".to_owned()]));
+            {
+                let services = runner.services.lock();
+                assert!(services["Ethernet"].web.enabled);
+                assert_eq!(services["Ethernet"].web.port, 7890);
+                assert!(services["Ethernet"].secure_web.enabled);
+                assert_eq!(services["Ethernet"].socks.port, 7890);
+                assert_eq!(
+                    services["Ethernet"].bypass_domains,
+                    vec!["corp.internal".to_owned()]
+                );
+            }
+
+            // Crash backup on disk must include both Wi-Fi and Ethernet pre-proxy snapshots.
+            let saved: Vec<ServiceSnapshot> =
+                serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+            assert_eq!(saved, vec![wifi_orig.clone(), eth_orig.clone()]);
+        }
+
+        // Clean exit restores both Wi-Fi and Ethernet.
+        {
+            let services = runner.services.lock();
+            assert!(!services["Wi-Fi"].web.enabled);
+            assert!(!services["Wi-Fi"].secure_web.enabled);
+            assert!(!services["Wi-Fi"].socks.enabled);
+            assert!(services["Wi-Fi"].bypass_domains.is_empty());
+
+            assert!(!services["Ethernet"].web.enabled);
+            assert!(!services["Ethernet"].secure_web.enabled);
+            assert_eq!(services["Ethernet"].socks, eth_orig.socks);
+            assert_eq!(services["Ethernet"].bypass_domains, eth_orig.bypass_domains);
+        }
         assert!(!backup.exists());
         let _ = fs::remove_dir_all(&dir);
     }
