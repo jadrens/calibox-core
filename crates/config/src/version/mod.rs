@@ -3,6 +3,7 @@
 //! `calibox-core convert` keeps the comments.
 
 mod v2;
+mod v3;
 
 use std::borrow::Cow;
 
@@ -13,8 +14,8 @@ type Update = fn(&str) -> Result<String>;
 /// The current format.
 pub const VERSION: usize = UPDATES.len() + 1;
 
-/// The first one turns version 1 into version 2. They get the text without the `version` line.
-const UPDATES: &[Update] = &[v2::update];
+/// The first one turns version 1 into version 2, and so on. They get the text without the `version` line.
+const UPDATES: &[Update] = &[v2::update, v3::update];
 
 /// The first line of a configuration in the current format.
 pub fn header() -> String {

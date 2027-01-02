@@ -28,7 +28,7 @@ route:
   - 'IN-MARK,work/games,default'                            # HTTP 代理请求头 X-Calibox-Mark 的值
   - 'IN-INTERFACE,br-lan/eth0,default'                       # 连接进入的网卡
   - 'DSCP,46/8-10,default'                                   # 0-63，取首个数据包
-  - 'DOMAIN,api.example.org,default,p100:l100MiB2'           # 完整域名．末尾可选：带宽权重与限速
+  - 'DOMAIN,api.example.org,default,p100:u20MiB:d100MiB2'           # 完整域名．末尾可选：带宽权重与限速
   - 'DOMAIN-SUFFIX,example.org,default'                      # 域名及其子域名
   - 'DOMAIN-KEYWORD,tracker,REJECT'                          # 域名中包含的文本
   - 'DOMAIN-WILDCARD,*.cdn-?.example.org,default'            # * 为任意文本，? 为一个字符
@@ -115,7 +115,7 @@ route:
 
 `PROCESS-PATH` 和 `PROCESS-PATH-REGEX` 在 Android 上可以写入配置，但不会命中．
 
-任意顶层规则可在 `TARGET` 后附加带宽权重与限速，例如 `DOMAIN,api.example.org,proxy,p100:l100MiB2`，见 [qos / 带宽调度](/docs/config/qos/)。
+任意顶层规则可在 `TARGET` 后附加带宽权重与限速，例如 `DOMAIN,api.example.org,proxy,p100:u20MiB:d100MiB2`，见 [qos / 带宽调度](/docs/config/qos/)。
 
 ## 何时检查规则
 

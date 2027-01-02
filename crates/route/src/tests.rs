@@ -663,9 +663,9 @@ fn qos_parameters() -> anyhow::Result<()> {
     let compile = |rule: &str| Router::new(&[rule.to_owned()], dir.path());
     for (rule, payload, qos) in [
         (
-            "DOMAIN,api.example.org,default,p100:l100MiB2",
+            "DOMAIN,api.example.org,default,p100:u20MiB:d100MiB2",
             "api.example.org",
-            "p100:l104857600B2",
+            "p100:u20971520B1:d104857600B2",
         ),
         (
             "DST-IP-CIDR,203.0.113.0/24,default,no-resolve,p5",
@@ -677,7 +677,7 @@ fn qos_parameters() -> anyhow::Result<()> {
             "203.0.113.0/24",
             "p5",
         ),
-        ("MATCH,default,l8Mbps", "", "l1000000B1"),
+        ("MATCH,default,d8Mbps", "", "d1000000B1"),
         (
             "AND,((NETWORK,TCP),(DST-PORT,443)),default,p7",
             "(NETWORK,TCP),(DST-PORT,443)",

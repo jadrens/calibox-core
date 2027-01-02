@@ -15,14 +15,14 @@ fn version_is_only_allowed_in_the_first_line() {
     let parse = |text: &str| Config::parse(Path::new("cfg.yaml"), text);
     let rest =
         "inbounds:\n  - { name: a, type: mixed, listen: '127.0.0.1:1' }\nroute: ['MATCH,DIRECT']\n";
-    for head in ["", "version: 1\n", "\n\r\nversion: 2 # x\n"] {
+    for head in ["", "version: 1\n", "\n\r\nversion: 2 # x\n", "version: 3\n"] {
         parse(&format!("{head}{rest}")).unwrap();
     }
     for bad in [
         format!("# a\nversion: 1\n{rest}"),
         format!("{rest}version: 1\n"),
         format!("version: 1\nversion: 1\n{rest}"),
-        format!("version: 3\n{rest}"),
+        format!("version: 4\n{rest}"),
         format!("version: a\n{rest}"),
     ] {
         assert!(parse(&bad).is_err(), "{bad}");

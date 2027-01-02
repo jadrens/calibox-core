@@ -6,7 +6,7 @@ sidebar_position: 1
 # 配置概览
 
 ```yaml
-version: 2
+version: 3
 config: {}
 perf: {}
 stats: {}
@@ -30,13 +30,14 @@ proxy: {}
 
 **`version`**: `integer`
 
-配置格式的版本号，目前为 `2`．只能写在文件的第一行，前面不能有注释．
+配置格式的版本号，目前为 `3`．只能写在文件的第一行，前面不能有注释．
 
 没有这一行时视为版本 `1`．文件开头的空行会被忽略．版本较旧时，内核在读取时逐个版本地转换，并使用转换后的配置，不修改原文件．要更新文件本身，运行 `calibox-core convert --in-place config.yaml`．原文件另存为 `config.yaml.v1`，注释会保留（`tun` 写成 `{ }` 形式且需要改动时除外）．版本比内核支持的新时报错．
 
 | 版本 | 改动 |
 | --- | --- |
 | `2` | `proxy.tun` 中的 `route-mode`、`auto-redirect`、`include-interface`、`exclude-interface`、`exclude-uid`、`exclude-uid-range`、`routing-mark` 和 `auto-redirect-input-mark` 移到 [`proxy.tun.linux`](/docs/config/tun/) |
+| `3` | `route` 规则的限速分为上传 `u` 和下载 `d`．原来同时限制两个方向的 `l100MiB2` 转换为 `u100MiB2:d100MiB2`，见 [qos](/docs/config/qos/#规则参数) |
 
 **`config`**: [`object`](/docs/config/config/)
 
@@ -1325,7 +1326,7 @@ groups:                                         # 策略组列表（支持嵌套
 #   up: 50Mbps                                  # 上行总带宽：auto（默认，自动探测）或速率，如 50Mbps / 6MiB
 #   down: auto                                  # 下行总带宽，格式同 up
 #   default-weight: 100                         # 未写 p 的规则与其他流量的权重（1..=10000，默认 100）
-#                                               # 规则写法：'DOMAIN,api.example.org,default,p100:l100MiB2'（权重 100，限速 100 MiB/s，2 秒令牌桶）
+#                                               # 规则写法：'DOMAIN,api.example.org,default,p100:u20MiB:d100MiB2'（权重 100，上传限速 20 MiB/s，下载限速 100 MiB/s、2 秒令牌桶）
 
 route:                                          # 路由规则列表（从上到下首次命中生效，至少一项）
   # - 'SLOT,default'                            # [可选] 动态路由规则（route.db）显式插入锚点（默认槽位 default 位于最前，bottom 位于最后一条 MATCH 前，可自定义 ^[A-Za-z0-9_.-]{1,64}$）

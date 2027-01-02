@@ -211,6 +211,31 @@ pub struct RouteRulesView {
     pub inactive: Vec<InactiveRouteRule>,
 }
 
+/// The rules follow the version of the configuration.
+fn upgrade(conn: &mut Connection) -> Result<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= 3 {
+        return Ok(());
+    }
+    let change = conn.transaction()?;
+    let rules = change
+        .prepare("SELECT id, rule FROM route_rules")?
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, rule) in rules {
+        if let Some(rule) = calibox_qos::split_limit(&rule) {
+            change.execute(
+                "UPDATE route_rules SET rule = ?1 WHERE id = ?2",
+                params![rule, id],
+            )?;
+        }
+    }
+    change.pragma_update(None, "user_version", 3)?;
+    Ok(change.commit()?)
+}
+
 pub struct RouteStore {
     conn: Mutex<Connection>,
     in_memory: bool,
@@ -238,7 +263,7 @@ impl RouteStore {
         self.in_memory
     }
 
-    fn init(conn: Connection, in_memory: bool) -> Result<Self> {
+    fn init(mut conn: Connection, in_memory: bool) -> Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -256,6 +281,7 @@ impl RouteStore {
              CREATE INDEX IF NOT EXISTS idx_route_rules_slot_prio
                  ON route_rules(slot, priority ASC, id ASC);",
         )?;
+        upgrade(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             in_memory,
@@ -652,5 +678,28 @@ mod tests {
         assert!(store.delete_rule(created.id).unwrap());
         store.restore_rule(&created).unwrap();
         assert_eq!(store.list_rules().unwrap(), vec![created]);
+    }
+
+    #[test]
+    fn rules_of_an_older_version_are_upgraded_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let rule = |store: &RouteStore| store.list_rules().unwrap()[0].rule.clone();
+        let store = RouteStore::open(dir.path()).unwrap();
+        store
+            .create_rule(CreateRouteRule {
+                rule: "DOMAIN,a.test,DIRECT,p5:l1MB2".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+        // Not touched, because this version has written it.
+        assert!(rule(&RouteStore::open(dir.path()).unwrap()).ends_with(",p5:l1MB2"));
+        let conn = Connection::open(dir.path().join("route.db")).unwrap();
+        conn.pragma_update(None, "user_version", 0).unwrap();
+        drop(conn);
+        for _ in 0..2 {
+            let store = RouteStore::open(dir.path()).unwrap();
+            assert_eq!(rule(&store), "DOMAIN,a.test,DIRECT,p5:u1MB2:d1MB2");
+        }
     }
 }

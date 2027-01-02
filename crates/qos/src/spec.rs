@@ -79,14 +79,16 @@ pub struct Limit {
     pub burst: f64,
 }
 
-/// QoS attached to one route rule: `p100:l100MiB2`.
+/// QoS attached to one route rule: `p100:u20MiB:d100MiB2`.
 ///
 /// - `p<weight>`: share of the bandwidth relative to the other busy rules.
-/// - `l<rate>[seconds]`: rate limit per direction, with a bucket of that many seconds (1).
+/// - `u<rate>[seconds]` and `d<rate>[seconds]`: limit of the upload and of the download, with a
+///   bucket of that many seconds (1).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RuleQos {
     pub weight: Option<u32>,
-    pub limit: Option<Limit>,
+    pub up: Option<Limit>,
+    pub down: Option<Limit>,
 }
 
 impl RuleQos {
@@ -98,11 +100,20 @@ impl RuleQos {
                     ensure!(qos.weight.is_none(), "duplicate weight in QoS {raw:?}");
                     qos.weight = Some(parse_weight(&part[1..])?);
                 }
-                Some(b'l' | b'L') => {
-                    ensure!(qos.limit.is_none(), "duplicate limit in QoS {raw:?}");
-                    qos.limit = Some(parse_limit(&part[1..])?);
+                Some(b'u' | b'U') => {
+                    ensure!(qos.up.is_none(), "duplicate upload limit in QoS {raw:?}");
+                    qos.up = Some(parse_limit(&part[1..])?);
                 }
-                _ => bail!("invalid QoS {raw:?}: expected e.g. p100, l100MiB2 or p100:l100MiB2"),
+                Some(b'd' | b'D') => {
+                    ensure!(
+                        qos.down.is_none(),
+                        "duplicate download limit in QoS {raw:?}"
+                    );
+                    qos.down = Some(parse_limit(&part[1..])?);
+                }
+                _ => {
+                    bail!("invalid QoS {raw:?}: expected e.g. p100, u20MiB or p100:u20MiB:d100MiB2")
+                }
             }
         }
         Ok(qos)
@@ -111,7 +122,7 @@ impl RuleQos {
     /// Whether a rule option is meant as QoS, so that its errors can be reported as such.
     pub fn looks_like(raw: &str) -> bool {
         let mut chars = raw.chars();
-        matches!(chars.next(), Some('p' | 'P' | 'l' | 'L'))
+        matches!(chars.next(), Some('p' | 'P' | 'u' | 'U' | 'd' | 'D'))
             && chars.next().is_some_and(|c| c.is_ascii_digit())
     }
 }
@@ -144,15 +155,71 @@ fn parse_limit(raw: &str) -> Result<Limit> {
 
 impl fmt::Display for RuleQos {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut separator = "";
         if let Some(weight) = self.weight {
             write!(f, "p{weight}")?;
+            separator = ":";
         }
-        if let Some(limit) = self.limit {
-            let separator = if self.weight.is_some() { ":" } else { "" };
-            write!(f, "{separator}l{}B{}", limit.rate.0, limit.burst)?;
+        for (name, limit) in [('u', self.up), ('d', self.down)] {
+            if let Some(limit) = limit {
+                write!(f, "{separator}{name}{}B{}", limit.rate.0, limit.burst)?;
+                separator = ":";
+            }
         }
         Ok(())
     }
+}
+
+/// Before version 3 of the configuration, `l<rate>` limited both directions of a rule. Returns the
+/// rule with `u<rate>:d<rate>` instead, or `None` if it has no such limit.
+pub fn split_limit(rule: &str) -> Option<String> {
+    let mut depth = 0;
+    let kind = rule.split(',').next()?.trim().to_ascii_uppercase();
+    let logic = matches!(kind.as_str(), "AND" | "OR" | "NOT" | "SUB-RULE");
+    let fields: Vec<&str> = rule
+        .split(|c| {
+            match c {
+                '(' if logic => depth += 1,
+                ')' if logic => depth -= 1,
+                _ => {}
+            }
+            c == ',' && depth == 0
+        })
+        .collect();
+    // The commas of these may belong to the value, so that only the last field can be an option.
+    let (first, explicit) = match kind.as_str() {
+        "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" | "LUA" => {
+            (fields.len().saturating_sub(1).max(3), true)
+        }
+        "MATCH" => (2, false),
+        _ => (3, false),
+    };
+    let fields: Vec<String> = (fields.iter().enumerate())
+        .map(|(index, field)| {
+            let (key, spec) = match field.split_once('=') {
+                Some((key, spec)) if key.trim().eq_ignore_ascii_case("qos") => {
+                    (format!("{key}="), spec)
+                }
+                _ if explicit => return (*field).to_owned(),
+                _ => (String::new(), *field),
+            };
+            if index < first {
+                return (*field).to_owned();
+            }
+            let parts = spec.split(':').map(|part| {
+                let start = part.len() - part.trim_start().len();
+                let (space, part) = part.split_at(start);
+                match part.strip_prefix(['l', 'L']) {
+                    Some(limit) if limit.starts_with(|c: char| c.is_ascii_digit()) => {
+                        format!("{space}u{}:d{limit}", limit.trim_end())
+                    }
+                    _ => format!("{space}{part}"),
+                }
+            });
+            key + &parts.collect::<Vec<_>>().join(":")
+        })
+        .collect();
+    Some(fields.join(",")).filter(|new| new != rule)
 }
 
 /// QoS of one rule together with the identity its flows share a class by.
@@ -198,33 +265,78 @@ mod tests {
 
     #[test]
     fn rule_specs() {
-        let qos = RuleQos::parse("p100:l100MiB2").unwrap();
+        let qos = RuleQos::parse("p100:u20MiB:d100MiB2").unwrap();
         assert_eq!(qos.weight, Some(100));
-        let limit = qos.limit.unwrap();
-        assert_eq!((limit.rate.0, limit.burst), (100 << 20, 2.0));
+        let values = |limit: Option<Limit>| limit.map(|limit| (limit.rate.0, limit.burst));
+        assert_eq!(values(qos.up), Some((20 << 20, 1.0)));
+        assert_eq!(values(qos.down), Some((100 << 20, 2.0)));
+        let down = RuleQos::parse("d1MB").unwrap();
+        assert_eq!(
+            (values(down.up), down.to_string().as_str()),
+            (None, "d1000000B1")
+        );
         assert_eq!(RuleQos::parse(&qos.to_string()).unwrap(), qos);
 
         assert_eq!(
-            RuleQos::parse("l10Mbps0.5s").unwrap().limit.unwrap().burst,
+            RuleQos::parse("u10Mbps0.5s").unwrap().up.unwrap().burst,
             0.5
         );
-        assert_eq!(RuleQos::parse("l10Mbps").unwrap().limit.unwrap().burst, 1.0);
-        assert_eq!(RuleQos::parse("l10MB:p5").unwrap().weight, Some(5));
+        assert_eq!(RuleQos::parse("d10MB:p5").unwrap().weight, Some(5));
         for raw in [
             "",
             "p",
             "p0",
             "p10001",
             "p1:p2",
-            "l5",
-            "l5MB:l6MB",
-            "l5MB0",
-            "l5MB61",
+            "l5MB",
+            "u5",
+            "u5MB:u6MB",
+            "d5MB:d6MB",
+            "u5MB0",
+            "d5MB61",
             "x1",
             "p1:",
-            "p1:l5MB2x",
+            "p1:u5MB2x",
         ] {
             assert!(RuleQos::parse(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_limit_of_both_directions_is_split() {
+        for (old, new) in [
+            ("MATCH,a,l8Mbps", "MATCH,a,u8Mbps:d8Mbps"),
+            (
+                "DOMAIN,a.test,b,p100:l100MiB2",
+                "DOMAIN,a.test,b,p100:u100MiB2:d100MiB2",
+            ),
+            (
+                "DST-IP-CIDR,192.0.2.0/24, b, qos=L1.5MB0.5s:p5, no-resolve",
+                "DST-IP-CIDR,192.0.2.0/24, b, qos=u1.5MB0.5s:d1.5MB0.5s:p5, no-resolve",
+            ),
+            (
+                "AND,((DOMAIN,a,l1MB),(DST-PORT,443)),b,l1MB",
+                "AND,((DOMAIN,a,l1MB),(DST-PORT,443)),b,u1MB:d1MB",
+            ),
+            (
+                "DOMAIN-REGEX,^l1{1,3}$,b,qos=l1MB",
+                "DOMAIN-REGEX,^l1{1,3}$,b,qos=u1MB:d1MB",
+            ),
+        ] {
+            assert_eq!(split_limit(old).as_deref(), Some(new));
+            assert_eq!(split_limit(new), None);
+        }
+        for rule in [
+            "",
+            "SLOT,l1MB",
+            "MATCH,l1MB",
+            "DOMAIN-KEYWORD,l1MB,l2MB",
+            "AND,((DOMAIN,a),(DST-PORT,1)),l1MB",
+            "DOMAIN-REGEX,a{1,l1MB,b",
+            "DOMAIN-REGEX,a,l1MB",
+            "DOMAIN,a,b,p5",
+        ] {
+            assert_eq!(split_limit(rule), None, "{rule}");
         }
     }
 }

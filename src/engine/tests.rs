@@ -2423,7 +2423,7 @@ mod qos_tests {
     #[tokio::test]
     async fn only_flows_that_need_it_are_shaped() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let weighted = "['DOMAIN,a.test,DIRECT,p200:l1MiB2', 'MATCH,DIRECT']";
+        let weighted = "['DOMAIN,a.test,DIRECT,p200:u1MiB2:d1MiB2', 'MATCH,DIRECT']";
         // Off: rules keep their QoS but every flow uses the plain outbound.
         for off in ["{}", "{enable: false, up: 1MB, down: 1MB}"] {
             let engine = build(dir.path(), off, weighted, None)?;
@@ -2431,7 +2431,7 @@ mod qos_tests {
             assert!(!shaped(&engine, "a.test").await && !shaped(&engine, "b.test").await);
         }
         // Without any weight there is nothing to share, so other flows stay untouched.
-        let limited = "['DOMAIN,a.test,DIRECT,l1MiB2', 'MATCH,DIRECT']";
+        let limited = "['DOMAIN,a.test,DIRECT,d1MiB2', 'MATCH,DIRECT']";
         let engine = build(dir.path(), "{enable: true}", limited, None)?;
         assert!(shaped(&engine, "a.test").await && !shaped(&engine, "b.test").await);
         // A weighted rule added at runtime brings every new flow in.
@@ -2456,7 +2456,7 @@ mod qos_tests {
     #[tokio::test]
     async fn limits_real_tcp_and_udp_flows() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let rules = "['MATCH,DIRECT,l2MB0.5']";
+        let rules = "['MATCH,DIRECT,d2MB0.5']";
         let engine = build(dir.path(), "{enable: true}", rules, None)?;
 
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
