@@ -759,6 +759,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
     # interface-name: eth0                      # [可选] 绑定直连出站网卡（SO_BINDTODEVICE，除 reject 外所有出站均支持） [需 root / CAP_NET_RAW]
     # bind-address: '198.51.100.2'              # [可选] 绑定出站单播源 IP（单字符串或 ['198.51.100.2', '2001:db8::2'] 双栈数组，除 reject 外均支持）
     # routing-mark: 2026                        # [可选] 覆盖该出站套接字的防火墙标记 SO_MARK（1..=2147483647，除 reject 外均支持） [需 root / CAP_NET_ADMIN 或 CAP_NET_RAW]
+    # rate-limit: { tx: 20Mbps, rx: 100Mbps }   # [可选] 该出站的总速率上限，上传 tx、下载 rx，至少一个（默认不限制，除 reject 外均支持）
     tfo: false                                  # 是否对直连 TCP 启用 TCP Fast Open（true / false / auto）（默认 false）
     # happy-eyeballs:                           # [可选] 双栈并发拨号参数（默认启用）
     #   enable: true                            # 是否开启 Happy Eyeballs（默认 true，false 则串行拨号）

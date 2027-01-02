@@ -2489,6 +2489,94 @@ mod qos_tests {
         );
         Ok(())
     }
+
+    fn limited(dir: &std::path::Path, limit: &str, prev: Option<&Engine>) -> Result<Engine> {
+        let yaml = format!(
+            "config: {{data-dir: '{}'}}\ninbounds: [{{name: local, type: socks5, listen: '127.0.0.1:1080'}}]\ndns: {{enable: false}}\noutbounds: [{{name: a, type: direct{limit}}}]\nroute: ['MATCH,a']\n",
+            dir.display()
+        );
+        let cfg = Config::parse(&dir.join("test.yaml"), &yaml)?;
+        Engine::build(&cfg, Arc::new(Native), false, prev)
+    }
+
+    #[tokio::test]
+    async fn an_outbound_without_a_limit_keeps_its_fast_paths() -> Result<()> {
+        use calibox_transport::Path;
+        let dir = tempfile::tempdir()?;
+        for off in ["", ", rate-limit: {enable: false, tx: 1MB, rx: 1MB}"] {
+            let engine = limited(dir.path(), off, None)?;
+            assert!(engine.dialers.limit("a").is_none());
+            assert_eq!(engine.packet_paths["a"], Path::Kernel);
+        }
+        let on = ", rate-limit: {rx: 1MB}";
+        let first = limited(dir.path(), on, None)?;
+        assert_eq!(first.packet_paths["a"], Path::Handler);
+        // Connections from before a reload share the limit with new ones.
+        let same = limited(dir.path(), on, Some(&first))?;
+        let other = limited(dir.path(), ", rate-limit: {rx: 2MB}", Some(&first))?;
+        let limit = |engine: &Engine| engine.dialers.limit("a").unwrap().clone();
+        assert!(Arc::ptr_eq(&limit(&first), &limit(&same)));
+        assert!(!Arc::ptr_eq(&limit(&first), &limit(&other)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_outbound_limits_both_directions_of_all_its_connections() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let engine = limited(dir.path(), ", rate-limit: {tx: 2MB, rx: 4MB}", None)?;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = server.local_addr()?.port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = server.accept().await {
+                tokio::spawn(async move {
+                    let mut data = vec![0; 1_000_000];
+                    socket.read_exact(&mut data).await?;
+                    socket.write_all(&data).await?;
+                    socket.write_all(&data).await
+                });
+            }
+        });
+        // Two connections send 1 MB and receive 2 MB each. That takes 1 s each way.
+        let run = || async {
+            let mut stream = engine.connect(flow("127.0.0.1", port)).await?;
+            let start = std::time::Instant::now();
+            stream.write_all(&vec![7; 1_000_000]).await?;
+            let sent = start.elapsed().as_secs_f64();
+            stream.read_exact(&mut vec![0; 2_000_000]).await?;
+            anyhow::Ok((sent, start.elapsed().as_secs_f64()))
+        };
+        let (a, b) = tokio::try_join!(run(), run())?;
+        let (sent, all) = (a.0.max(b.0), a.1.max(b.1));
+        assert!((0.8..1.3).contains(&sent), "{sent}");
+        assert!((1.6..2.5).contains(&all), "{all}");
+
+        // The endpoint that the clients share takes another way to a direct node.
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let mut target = flow("127.0.0.1", echo.local_addr()?.port());
+        target.origin.client.user = Some(0);
+        tokio::spawn(async move {
+            let mut buf = [0; 100];
+            let (_, peer) = echo.recv_from(&mut buf).await.unwrap();
+            // 8 MB in 0.5 s.
+            for _ in 0..100 {
+                for _ in 0..80 {
+                    echo.send_to(&[7; 1000], peer).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let endpoint = Arc::new(engine).udp_endpoint([1; 8]);
+        let handler = endpoint.expect("the engine shares endpoints");
+        let mut session = handler.associate(target).await?.unwrap();
+        session.send(b"go".to_vec()).await?;
+        let mut received = 0;
+        while let Ok(packet) = timeout(Duration::from_millis(300), session.recv()).await {
+            received += packet?.len();
+        }
+        // 2 MB and the burst pass, or a little more on a slow machine. The rest is lost.
+        assert!((1_000_000..4_000_000).contains(&received), "{received}");
+        Ok(())
+    }
 }
 
 #[cfg(test)]

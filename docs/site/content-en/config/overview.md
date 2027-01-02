@@ -757,6 +757,7 @@ outbounds:                                      # Outbound node list (DIRECT and
     # interface-name: eth0                      # [optional] Bind the direct outbound to a NIC (SO_BINDTODEVICE; supported by all outbounds except reject) [requires root / CAP_NET_RAW]
     # bind-address: '198.51.100.2'              # [optional] Bind outbound unicast source IP (single string or dual-stack array ['198.51.100.2', '2001:db8::2']; supported by all except reject)
     # routing-mark: 2026                        # [optional] Override firewall mark SO_MARK on this outbound's sockets (1..=2147483647; supported by all except reject) [requires root / CAP_NET_ADMIN or CAP_NET_RAW]
+    # rate-limit: { tx: 20Mbps, rx: 100Mbps }   # [optional] Total rate through this outbound, upload tx and download rx, at least one (default: no limit; all except reject)
     tfo: false                                  # Enable TCP Fast Open (true / false / auto) for direct TCP (default false)
     # happy-eyeballs:                           # [optional] Dual-stack concurrent dialing (enabled by default)
     #   enable: true                            # Enable Happy Eyeballs (default true; false dials serially)

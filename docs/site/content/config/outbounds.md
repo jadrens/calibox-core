@@ -47,3 +47,34 @@ outbounds:                                      # 默认：[]，只有 DIRECT �
 | `L3` | TCP、UDP 和 ping | `direct`、`direct-lab`、`wireguard`、`tailscale`、`lfp` |
 
 规则选中的出站级别不足时，该流量会被拒绝．见[何时检查规则](/docs/config/route/#he-shi-jian-cha-gui-ze)．
+
+## `rate-limit`
+
+```yaml
+outbounds:
+  - name: edge
+    type: socks5
+    server: proxy.example.org
+    port: 1080
+    rate-limit:
+      tx: 20Mbps    # 上传
+      rx: 100Mbps   # 下载
+```
+
+限制经过该节点的总速率，所有连接共用．`reject` 以外的类型都支持．通过 [`dialer-proxy`](/docs/config/group/#dialer-proxy-allowed-dialer-group) 经过该节点的流量也计算在内．
+
+**`rate-limit.enable`**: `boolean`
+
+是否限速．默认为 `true`．设为 `false` 与不写 `rate-limit` 相同，不增加任何开销．
+
+**`rate-limit.tx`** / **`rate-limit.rx`**: `string`
+
+上传和下载的速率，例如 `20Mbps` 或 `2.5MB`，范围为 1 KiB/s 到 1 TiB/s．单位写法见 [qos](/docs/config/qos/#规则参数)．至少填写一个，没有填写的方向不限速．
+
+- 下载超出限制时，UDP 包最多排队约 20 毫秒，之后丢弃．TCP 不丢数据，而是放慢读取，由接收窗口让对方减速．两种方式都会让对方降低发送速率．
+- 上传超出限制时，TCP 放慢写入；UDP 每条流最多排队 128 个包，之后丢弃新包．
+- 空闲之后可以突发 0.1 秒的流量．
+- 计算的是应用数据，不含代理协议和 IP 头，所以网卡上的速率会略高．
+- 限速的节点不走 `splice(2)`、DirTLS 直通和内核转发，CPU 占用会高一些．
+- 内核自己直连发出的 DNS 查询不受限制．
+- 要按规则限速，请使用 [qos](/docs/config/qos/)．两者同时设置时都生效．

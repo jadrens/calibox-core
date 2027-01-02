@@ -219,7 +219,20 @@ impl Engine {
                     .map_err(std::io::Error::other)
             })
         });
-        let dialers = crate::dialer::Dialers::new(cfg, &groups, Some(resolver), select_store)?;
+        // As with QoS, old connections go on sharing an unchanged limit.
+        let limits = (cfg.outbounds.iter())
+            .filter_map(|node| {
+                let config = node.rate_limit?;
+                let limit = previous
+                    .and_then(|prev| prev.dialers.limit(&node.name))
+                    .filter(|limit| !check && *limit.config() == config)
+                    .cloned()
+                    .or_else(|| calibox_qos::OutboundLimit::new(config).map(Arc::new))?;
+                Some((node.name.clone(), limit))
+            })
+            .collect();
+        let dialers =
+            crate::dialer::Dialers::new(cfg, &groups, Some(resolver), select_store, limits)?;
         let direct_handler: Arc<dyn Handler> = Arc::new(calibox_outbound::Direct::new(
             "DIRECT",
             calibox_outbound::DirectOptions::default(),
@@ -247,7 +260,9 @@ impl Engine {
             let is_plain = node.kind == "direct"
                 && node.option("tcp-congestion").is_none()
                 && calibox_outbound::node_bind_options(node) == Default::default();
+            let limit = dialers.limit(&node.name);
             let path = match node.kind.as_str() {
+                _ if limit.is_some() => Path::Handler,
                 _ if is_plain => Path::Kernel,
                 "wireguard" | "lfp" => Path::Tunnel,
                 _ => Path::Handler,
@@ -256,7 +271,10 @@ impl Engine {
             match node.role() {
                 Role::Direct => {
                     let upstream = dns.direct_upstream();
-                    let handler = calibox_outbound::build_direct(node, upstream, Some(&dns))?;
+                    let mut handler = calibox_outbound::build_direct(node, upstream, Some(&dns))?;
+                    if let Some(limit) = limit {
+                        handler = limit.outbound(handler);
+                    }
                     nodes.insert(node.name.clone(), handler);
                     direct_nodes.insert(node.name.clone());
                     reject_nodes.remove(&node.name);

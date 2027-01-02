@@ -2,10 +2,12 @@
 //!
 //! The layer only exists for connections that need it: the engine holds no [`Qos`] at all
 //! when it is disabled, and [`Qos::attach`] returns `None` for flows nothing would shape.
+//! [`OutboundLimit`] is the limit of one node, for all flows through it.
 
 mod auto;
 mod config;
 mod flow;
+mod outbound;
 mod shaper;
 mod spec;
 #[cfg(test)]
@@ -13,6 +15,7 @@ mod tests;
 
 pub use config::{Bandwidth, QosConfig};
 pub use flow::FlowQos;
+pub use outbound::{OutboundLimit, OutboundLimits, RateLimit};
 pub use spec::{Limit, Rate, RuleQos, RuleTag};
 
 use parking_lot::Mutex;

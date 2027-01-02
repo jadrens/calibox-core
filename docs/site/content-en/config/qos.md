@@ -52,7 +52,7 @@ Written after `TARGET`, in any order with `no-resolve` and `src`, joined by `:`.
 - Weights only matter while the bandwidth is full. Unused share goes to the other busy rules by weight, so none is wasted.
 - As soon as one rule sets `p`, all traffic is scheduled. With only `l` in use, other traffic keeps its original path.
 - Scheduled connections skip `splice(2)` and the dirtls direct relay, so they use more CPU than those paths.
-- UDP uploads beyond the share queue up to 128 packets per flow. Newer packets are then dropped.
+- UDP uploads beyond the share queue up to 128 packets per flow. Newer packets are then dropped. Downloads beyond it wait for about 20 ms at most and are then dropped, so that the sender soon slows down.
 
 ## Automatic detection
 

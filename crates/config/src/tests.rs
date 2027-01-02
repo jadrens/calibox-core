@@ -964,6 +964,27 @@ route: ['MATCH,DIRECT']
 }
 
 #[test]
+fn rate_limit_is_for_outbounds_that_carry_traffic() {
+    let parse = |inbound: &str, outbound: &str| {
+        let text = format!(
+            "inbounds: [{{name: in, type: socks5, listen: '127.0.0.1:17890'{inbound}}}]\noutbounds: [{{name: a, {outbound}}}]\nroute: ['MATCH,DIRECT']\n"
+        );
+        Config::parse(Path::new("/etc/calibox/cfg.yaml"), &text)
+    };
+    let limit = "rate-limit: {tx: 20Mbps, rx: 100Mbps}";
+    let config = parse("", &format!("type: direct, {limit}")).unwrap();
+    assert!(config.outbounds[0].rate_limit.unwrap().enable);
+    for (inbound, outbound) in [
+        (format!(", {limit}"), "type: direct".to_owned()),
+        (String::new(), format!("type: reject, {limit}")),
+        (String::new(), "type: direct, rate-limit: {}".into()),
+        (String::new(), "type: direct, rate-limit: null".into()),
+    ] {
+        assert!(parse(&inbound, &outbound).is_err(), "{outbound}");
+    }
+}
+
+#[test]
 fn adtp_ftcp_tun_conflicts_with_proxy_tun_are_rejected() {
     let parse = |yaml: &str| Config::parse(Path::new("/etc/calibox/cfg.yaml"), yaml);
     let base_tun = |tun_addrs: &str, inbounds_extra: &str, outbounds_extra: &str| {
