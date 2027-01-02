@@ -16,7 +16,7 @@ mod tests;
 pub use config::{Bandwidth, QosConfig};
 pub use flow::FlowQos;
 pub use outbound::{OutboundLimit, OutboundLimits, RateLimit};
-pub use spec::{Limit, Rate, RuleQos, RuleTag};
+pub use spec::{Limit, Rate, RuleQos, RuleTag, split_limit};
 
 use parking_lot::Mutex;
 use shaper::Shaper;
@@ -73,8 +73,8 @@ impl Qos {
             return *index;
         }
         let weight = tag.qos.weight.unwrap_or(self.config.default_weight);
-        let index = self.up.add_class(weight, tag.qos.limit);
-        let same = self.down.add_class(weight, tag.qos.limit);
+        let index = self.up.add_class(weight, tag.qos.up);
+        let same = self.down.add_class(weight, tag.qos.down);
         debug_assert_eq!(index, same);
         classes.insert(tag.key.clone(), index);
         index

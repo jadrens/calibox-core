@@ -6,7 +6,7 @@ sidebar_position: 1
 # Overview
 
 ```yaml
-version: 2
+version: 3
 config: {}
 perf: {}
 stats: {}
@@ -28,13 +28,14 @@ The configuration file must have the extension `.yaml` or `.yml`. Relative paths
 
 **`version`**: `integer`
 
-The version of the configuration format, currently `2`. It must be the first line of the file, with no comment before it.
+The version of the configuration format, currently `3`. It must be the first line of the file, with no comment before it.
 
 Without this line, the file counts as version `1`. Empty lines before it are ignored. An older version is converted one version at a time when the core reads it. The core runs with the result and does not change the file. To update the file itself, run `calibox-core convert --in-place config.yaml`. The old file stays as `config.yaml.v1`. Comments are kept, unless `tun` is written with `{ }` and has to change. A version newer than the core supports is an error.
 
 | Version | Change |
 | --- | --- |
 | `2` | `route-mode`, `auto-redirect`, `include-interface`, `exclude-interface`, `exclude-uid`, `exclude-uid-range`, `routing-mark` and `auto-redirect-input-mark` of `proxy.tun` moved to [`proxy.tun.linux`](/docs/config/tun/) |
+| `3` | Rules in `route` limit the upload with `u` and the download with `d`. `l100MiB2`, which limited both, becomes `u100MiB2:d100MiB2`. See [qos](/docs/config/qos/#rule-parameters) |
 
 **`config`**: [`object`](/docs/config/config/)
 
@@ -1323,7 +1324,7 @@ groups:                                         # Policy group list (nested refe
 #   up: 50Mbps                                  # Total upload bandwidth: auto (default, detected) or a rate such as 50Mbps / 6MiB
 #   down: auto                                  # Total download bandwidth, same format as up
 #   default-weight: 100                         # Weight of rules without p and of other traffic (1..=10000, default 100)
-#                                               # Rule syntax: 'DOMAIN,api.example.org,default,p100:l100MiB2' (weight 100, limit 100 MiB/s, 2 second bucket)
+#                                               # Rule syntax: 'DOMAIN,api.example.org,default,p100:u20MiB:d100MiB2' (weight 100, upload limit 20 MiB/s, download limit 100 MiB/s with a 2 second bucket)
 
 route:                                          # Route rule list (first match from top to bottom wins; at least one entry)
   # - 'SLOT,default'                            # [optional] Explicit anchor for inserting dynamic route rules (route.db) (default slot default is first, bottom is before the last MATCH; custom names match ^[A-Za-z0-9_.-]{1,64}$)

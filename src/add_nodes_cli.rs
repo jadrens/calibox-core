@@ -265,12 +265,12 @@ mod tests {
 
     #[test]
     fn a_native_file_keeps_its_order_and_values() {
-        let text = "version: 2\n# note\nroute:\n  - MATCH,main\ninbounds:\n  - name: in\n    type: socks5\n    listen: 127.0.0.1:1080\noutbounds:\n  - type: vless\n    name: edge\n    server: 192.0.2.1\n    port: 443\n    uuid: 22222222-2222-4222-8222-222222222222\n    transport:\n      type: reality\n      config: {server-name: a.test, public-key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE, short-id: 00e1}\ngroups:\n  - {name: ads, type: select, proxies: [REJECT, DIRECT]}\n  - {name: main, type: select, proxies: [edge]}\n";
+        let text = "version: 3\n# note\nroute:\n  - MATCH,main\ninbounds:\n  - name: in\n    type: socks5\n    listen: 127.0.0.1:1080\noutbounds:\n  - type: vless\n    name: edge\n    server: 192.0.2.1\n    port: 443\n    uuid: 22222222-2222-4222-8222-222222222222\n    transport:\n      type: reality\n      config: {server-name: a.test, public-key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE, short-id: 00e1}\ngroups:\n  - {name: ads, type: select, proxies: [REJECT, DIRECT]}\n  - {name: main, type: select, proxies: [edge]}\n";
         let added = add_nodes(text, LINKS).unwrap();
         assert_eq!(added.nodes, ["edge 2", "edge 3"]);
         assert_eq!(added.group.as_deref(), Some("main"));
         assert!(
-            added.yaml.starts_with("version: 2\nroute:"),
+            added.yaml.starts_with("version: 3\nroute:"),
             "{}",
             added.yaml
         );

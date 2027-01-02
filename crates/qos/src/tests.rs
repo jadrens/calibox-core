@@ -173,7 +173,7 @@ async fn limit_allows_its_bucket_then_holds_the_rate() {
     // Only a limit: the link is not shared and other flows stay untouched.
     let qos = qos(serde_json::json!({"enable": true}), false);
     assert!(qos.attach(None).is_none());
-    let rule = tag("a", "l1MB2");
+    let rule = tag("a", "u5MB:d1MB2");
     let loads: Vec<_> = (0..3)
         .map(|_| Load::start(&qos, Some(&rule), None, Duration::ZERO))
         .collect();
@@ -192,7 +192,7 @@ async fn limit_allows_its_bucket_then_holds_the_rate() {
 #[tokio::test(start_paused = true)]
 async fn limit_and_weight_combine() {
     let qos = fixed("10MB");
-    let capped = Load::start(&qos, Some(&tag("a", "p900:l2MB0.5")), None, Duration::ZERO);
+    let capped = Load::start(&qos, Some(&tag("a", "p900:d2MB0.5")), None, Duration::ZERO);
     let rest = Load::start(&qos, None, None, Duration::ZERO);
     sleep(Duration::from_secs(2)).await;
     (capped.take(), rest.take());

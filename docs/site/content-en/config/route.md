@@ -28,7 +28,7 @@ route:
   - 'IN-MARK,work/games,default'                            # Value of the header X-Calibox-Mark for the HTTP proxy
   - 'IN-INTERFACE,br-lan/eth0,default'                       # Interface the connection arrived on
   - 'DSCP,46/8-10,default'                                   # 0-63, first packet
-  - 'DOMAIN,api.example.org,default,p100:l100MiB2'           # Exact domain. The end is optional: weight and rate limit
+  - 'DOMAIN,api.example.org,default,p100:u20MiB:d100MiB2'           # Exact domain. The end is optional: weight and rate limit
   - 'DOMAIN-SUFFIX,example.org,default'                      # The domain and its subdomains
   - 'DOMAIN-KEYWORD,tracker,REJECT'                          # Text anywhere in the domain
   - 'DOMAIN-WILDCARD,*.cdn-?.example.org,default'            # * is any text, ? is one character
@@ -115,7 +115,7 @@ If the destination is a domain, also one restored from a Fake-IP, rules for the 
 
 On Android, `PROCESS-PATH` and `PROCESS-PATH-REGEX` are accepted but never match.
 
-Any top-level rule can carry a bandwidth weight and a rate limit after `TARGET`, e.g. `DOMAIN,api.example.org,proxy,p100:l100MiB2`. See [qos](/docs/config/qos/).
+Any top-level rule can carry a bandwidth weight and a rate limit after `TARGET`, e.g. `DOMAIN,api.example.org,proxy,p100:u20MiB:d100MiB2`. See [qos](/docs/config/qos/).
 
 ## When Rules Are Checked
 
