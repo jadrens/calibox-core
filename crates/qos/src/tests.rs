@@ -173,7 +173,7 @@ async fn limit_allows_its_bucket_then_holds_the_rate() {
     // Only a limit: the link is not shared and other flows stay untouched.
     let qos = qos(serde_json::json!({"enable": true}), false);
     assert!(qos.attach(None).is_none());
-    let rule = tag("a", "l1MB2");
+    let rule = tag("a", "u5MB:d1MB2");
     let loads: Vec<_> = (0..3)
         .map(|_| Load::start(&qos, Some(&rule), None, Duration::ZERO))
         .collect();
@@ -192,7 +192,7 @@ async fn limit_allows_its_bucket_then_holds_the_rate() {
 #[tokio::test(start_paused = true)]
 async fn limit_and_weight_combine() {
     let qos = fixed("10MB");
-    let capped = Load::start(&qos, Some(&tag("a", "p900:l2MB0.5")), None, Duration::ZERO);
+    let capped = Load::start(&qos, Some(&tag("a", "p900:d2MB0.5")), None, Duration::ZERO);
     let rest = Load::start(&qos, None, None, Duration::ZERO);
     sleep(Duration::from_secs(2)).await;
     (capped.take(), rest.take());
@@ -321,5 +321,91 @@ fn config_block() {
         r#"{"bandwidth":"1MB"}"#,
     ] {
         assert!(serde_json::from_str::<QosConfig>(bad).is_err(), "{bad}");
+    }
+}
+
+fn limit(tx: Option<&str>, rx: Option<&str>) -> Arc<OutboundLimit> {
+    let rate = |raw: Option<&str>| raw.map(|raw| Rate::parse(raw).unwrap());
+    let config = RateLimit {
+        enable: true,
+        tx: rate(tx),
+        rx: rate(rx),
+    };
+    Arc::new(OutboundLimit::new(config).unwrap())
+}
+
+/// The sender only slows down if the excess is lost soon, not delayed.
+#[tokio::test(start_paused = true)]
+async fn udp_downloads_over_the_limit_are_dropped_and_not_delayed() -> Result<()> {
+    let limit = limit(None, Some("1MB"));
+    let (out, _uploads) = mpsc::unbounded_channel();
+    let (reply, replies) = mpsc::unbounded_channel();
+    let mut session = limit.datagram(Box::new(Pipe(out, replies)));
+    let start = Instant::now();
+    let now = move || start.elapsed().as_micros() as u64;
+    // Four times the limit.
+    tokio::spawn(async move {
+        loop {
+            for _ in 0..4 {
+                let mut packet = now().to_be_bytes().to_vec();
+                packet.resize(1000, 0);
+                if reply.send(packet).is_err() {
+                    return;
+                }
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let (mut bytes, mut oldest) = (0, 0);
+    while start.elapsed() < Duration::from_secs(5) {
+        let packet = session.recv().await?;
+        bytes += packet.len();
+        oldest = oldest.max(now() - u64::from_be_bytes(packet[..8].try_into()?));
+    }
+    near(bytes as f64, 5.1 * MB, 0.03);
+    assert!(oldest < 50_000, "{oldest} us");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_gets_its_part_beside_a_stream() -> Result<()> {
+    let limit = limit(None, Some("1MB"));
+    let (client, mut server) = tokio::io::duplex(65536);
+    let mut stream = limit.flow.stream(Box::new(client));
+    tokio::spawn(async move { while server.write_all(&[0; 65536]).await.is_ok() {} });
+    tokio::spawn(async move {
+        let mut buf = vec![0; 65536];
+        while stream.read(&mut buf).await.is_ok() {}
+    });
+    let (out, _uploads) = mpsc::unbounded_channel();
+    let (reply, replies) = mpsc::unbounded_channel();
+    let mut session = limit.datagram(Box::new(Pipe(out, replies)));
+    tokio::spawn(async move {
+        // Twice the limit.
+        while (0..10).all(|_| reply.send(vec![0; 200]).is_ok()) {
+            sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let start = Instant::now();
+    let mut bytes = 0;
+    while start.elapsed() < Duration::from_secs(5) {
+        bytes += session.recv().await?.len();
+    }
+    // Half of it.
+    near(bytes as f64, 2.5 * MB, 0.2);
+    Ok(())
+}
+
+#[test]
+fn rate_limit_block() {
+    let parse = |json: &str| serde_json::from_str::<RateLimit>(json);
+    let both = parse(r#"{"tx":"20Mbps","rx":"100MiB"}"#).unwrap();
+    assert!(both.enable && OutboundLimit::new(both).is_some());
+    let off = parse(r#"{"enable":false,"rx":"1MB"}"#).unwrap();
+    off.validate().unwrap();
+    assert!(OutboundLimit::new(off).is_none());
+    assert!(parse("{}").unwrap().validate().is_err());
+    for bad in [r#"{"rx":"fast"}"#, r#"{"rx":null}"#, r#"{"down":"1MB"}"#] {
+        assert!(parse(bad).is_err(), "{bad}");
     }
 }

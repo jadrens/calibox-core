@@ -98,12 +98,15 @@ struct Session {
     peer: SocketAddr,
     auth: Arc<[Auth]>,
     user: Option<usize>,
+    /// From the request, see [`http::MARK`].
+    label: Option<Arc<str>>,
     handler: Arc<dyn Handler>,
 }
 
 impl Session {
     fn flow(&self, target: Target) -> Flow {
-        let origin = Origin::new(&*self.name, self.peer).user(self.user);
+        let mut origin = Origin::new(&*self.name, self.peer).user(self.user);
+        origin.ingress.label = self.label.clone();
         Flow::new(target, origin)
     }
 
@@ -188,6 +191,7 @@ pub async fn serve_with_interface(
             peer,
             auth: auth.clone(),
             user: None,
+            label: None,
             handler: calibox_transport::Tagged::accepted(&handler, &socket),
         };
         let acceptor = acceptor.clone();

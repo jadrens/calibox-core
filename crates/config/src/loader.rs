@@ -72,6 +72,7 @@ impl Config {
                 "bind-address is outbound-only; set the inbound bind IP in listen"
             );
             ensure!(node.routing_mark.is_none(), "routing-mark is outbound-only");
+            ensure!(node.rate_limit.is_none(), "rate-limit is outbound-only");
             if let Some(iface) = &node.interface_name {
                 validate_interface_name(iface)?;
             }

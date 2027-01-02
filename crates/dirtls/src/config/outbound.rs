@@ -6,7 +6,8 @@ use super::{
 use crate::{
     Guards, Outbound, OutboundMode, RealityClient, RealityOutbound,
     encryption::ClientInstance,
-    splice::{Identity, key},
+    side::SideChannel,
+    splice::{EchOverflow, Identity, key},
     vision::Seed,
     xudp::{DEFAULT_MULTI_SESSION_MAX, Pool as XudpPool, XudpReuseMode},
 };
@@ -171,10 +172,15 @@ impl Outbound {
                     .transpose()?
                     .map(Arc::new);
                 options.congestion = tcp_congestion(sec.tcp_congestion, with_splice)?;
+                let side = (ech.overflow == EchOverflow::SideChannel
+                    && identity.is_some()
+                    && encryption.is_none())
+                .then(|| Arc::new(SideChannel::new()));
                 let mode = OutboundMode::Reality(Box::new(RealityOutbound {
                     client,
                     identity,
                     ech,
+                    side,
                     vision,
                     seed: sec
                         .ext

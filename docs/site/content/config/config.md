@@ -42,6 +42,8 @@ config:
   #     url: 'https://example.org/GeoIP.dat'
   #   geosite:                                   # geosite.dat．字段同 core
   #     url: 'https://example.org/GeoSite.dat'
+  #   geoapp:                                    # geoapp.dat．字段同 core
+  #     url: 'https://example.org/geoapp.dat'
   #   asn:                                       # ASN.mmdb．字段同 core
   #     url: 'https://example.org/ASN.mmdb'
   #   ui:                                        # Web 面板．字段同 core
@@ -252,6 +254,9 @@ config:
     geosite:
       url: 'https://updates.example.org/GeoSite.dat'
       interval: 12h
+    geoapp:
+      url: 'https://updates.example.org/geoapp.dat'
+      interval: 7d
     asn:
       url: 'https://updates.example.org/ASN.mmdb'
       interval: 7d
@@ -260,7 +265,7 @@ config:
       interval: 30d
 ```
 
-**`core` / `geoip` / `geosite` / `asn` / `ui`**: `{ url, interval? }`
+**`core` / `geoip` / `geosite` / `geoapp` / `asn` / `ui`**: `{ url, interval? }`
 
 更新源．均为可选，互不依赖．设置后在后台定时更新，`interval: 0` 时除外．
 
@@ -269,6 +274,7 @@ config:
 | `core` | 内核二进制文件．替换前先用 `--check` 测试新文件 |
 | `geoip` | `data-dir` 中的 `geoip.dat` |
 | `geosite` | `data-dir` 中的 `geosite.dat` |
+| `geoapp` | `data-dir` 中的 `geoapp.dat` |
 | `asn` | `data-dir` 中的 `ASN.mmdb`，供 [`IP-ASN`](/docs/config/route/#asn-shu-ju-ku) 规则使用．必须是未压缩的 `.mmdb` 文件 |
 | `ui` | [`api.ui`](/docs/config/api/) 中的 Web 面板，格式为 ZIP．整个目录会被替换，因此其中不能存放其他文件 |
 
@@ -277,6 +283,6 @@ config:
 - `url`：必填．只允许 HTTPS（包括所有重定向目标），不能包含用户名或密码．最多跟随 10 次重定向．
 - `interval`：该更新源的更新间隔．默认为 `24h`，`0` 表示从不自动更新，此时仍可通过 API 手动更新．取值范围为 `1s–365d`．可以填写正整数秒，也可以使用带 `s`、`m`、`h`、`d` 和 `w` 单位的时长，如 `12h` 或 `1d12h`．
 
-数据库通过检查后才会替换旧文件，随后重新载入规则，不断开连接．如果规则需要的数据库不在 `data-dir` 中，内核会在启动、重载和运行 `--check` 时下载它：使用上面设置的来源；没有设置时通过 jsDelivr 使用 [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geoip`、`geosite`）和 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)（`asn`），jsDelivr 无法访问时改从 GitHub 下载．下载进度写入日志．下载失败时配置报错．
+数据库通过检查后才会替换旧文件，随后重新载入规则，不断开连接．如果规则需要的数据库不在 `data-dir` 中，内核会在启动、重载和运行 `--check` 时下载它：使用上面设置的来源；没有设置时通过 jsDelivr 使用 [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat)（`geoip`、`geosite`）、[jadrens/geoapp](https://github.com/jadrens/geoapp)（`geoapp`）和 [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip)（`asn`），jsDelivr 无法访问时改从 GitHub 下载．下载进度写入日志．下载失败时配置报错．
 
-> 注意：热重载（`PUT /configs`、`POST /restart` 或 `SIGHUP`）可以修改所有更新源的 `interval`，也可以增减数据库更新源（`geoip`、`geosite`、`asn`）或修改其 `url`；但不能增减 `core` 和 `ui` 或修改它们的 `url`，这些修改需要重启．
+> 注意：热重载（`PUT /configs`、`POST /restart` 或 `SIGHUP`）可以修改所有更新源的 `interval`，也可以增减数据库更新源（`geoip`、`geosite`、`geoapp`、`asn`）或修改其 `url`；但不能增减 `core` 和 `ui` 或修改它们的 `url`，这些修改需要重启．

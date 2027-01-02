@@ -164,7 +164,7 @@ impl Dialers {
                                 .map(calibox_transport::Dialer::new)
                         })
                     });
-                let handler: Arc<dyn Handler> = if let Some(reason) = node.disabled_reason() {
+                let mut handler: Arc<dyn Handler> = if let Some(reason) = node.disabled_reason() {
                     Arc::new(DisabledHandler {
                         name: current.to_owned(),
                         reason: reason.to_owned(),
@@ -178,6 +178,10 @@ impl Dialers {
                     )
                     .with_context(|| format!("building outbound {current}"))?
                 };
+                // Here, so that it also counts as a hop of other nodes.
+                if let Some(limit) = self.limit(current) {
+                    handler = limit.outbound(handler);
+                }
                 entries.insert(
                     current.into(),
                     Arc::new(Entry {

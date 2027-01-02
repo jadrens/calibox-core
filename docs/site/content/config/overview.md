@@ -6,7 +6,7 @@ sidebar_position: 1
 # 配置概览
 
 ```yaml
-version: 2
+version: 3
 config: {}
 perf: {}
 stats: {}
@@ -30,13 +30,14 @@ proxy: {}
 
 **`version`**: `integer`
 
-配置格式的版本号，目前为 `2`．只能写在文件的第一行，前面不能有注释．
+配置格式的版本号，目前为 `3`．只能写在文件的第一行，前面不能有注释．
 
 没有这一行时视为版本 `1`．文件开头的空行会被忽略．版本较旧时，内核在读取时逐个版本地转换，并使用转换后的配置，不修改原文件．要更新文件本身，运行 `calibox-core convert --in-place config.yaml`．原文件另存为 `config.yaml.v1`，注释会保留（`tun` 写成 `{ }` 形式且需要改动时除外）．版本比内核支持的新时报错．
 
 | 版本 | 改动 |
 | --- | --- |
 | `2` | `proxy.tun` 中的 `route-mode`、`auto-redirect`、`include-interface`、`exclude-interface`、`exclude-uid`、`exclude-uid-range`、`routing-mark` 和 `auto-redirect-input-mark` 移到 [`proxy.tun.linux`](/docs/config/tun/) |
+| `3` | `route` 规则的限速分为上传 `u` 和下载 `d`．原来同时限制两个方向的 `l100MiB2` 转换为 `u100MiB2:d100MiB2`，见 [qos](/docs/config/qos/#规则参数) |
 
 **`config`**: [`object`](/docs/config/config/)
 
@@ -218,6 +219,9 @@ config:                                         # 内核全局运行参数
   #   geosite:                                  # [可选] GeoSite 数据库更新源
   #     url: 'https://updates.example.org/GeoSite.dat' # GeoSite.dat 下载 URL
   #     interval: 12h                           # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，0 为从不自动更新，默认 24h）
+  #   geoapp:                                   # [可选] 应用数据库更新源（供 GEOAPP 规则使用，写入 data-dir/geoapp.dat）
+  #     url: 'https://updates.example.org/geoapp.dat'
+  #     interval: 7d
   #   asn:                                      # [可选] ASN 数据库更新源（供 IP-ASN 规则使用；未压缩的 .mmdb，写入 data-dir/ASN.mmdb）
   #     url: 'https://updates.example.org/ASN.mmdb' # ASN.mmdb 下载 URL
   #     interval: 7d                            # [可选] 该更新源的更新间隔（正整数秒，或带 s/m/h/d/w 单位的时长，如 30m、1d12h；1s..=365d，0 为从不自动更新，默认 24h）
@@ -756,6 +760,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
     # interface-name: eth0                      # [可选] 绑定直连出站网卡（SO_BINDTODEVICE，除 reject 外所有出站均支持） [需 root / CAP_NET_RAW]
     # bind-address: '198.51.100.2'              # [可选] 绑定出站单播源 IP（单字符串或 ['198.51.100.2', '2001:db8::2'] 双栈数组，除 reject 外均支持）
     # routing-mark: 2026                        # [可选] 覆盖该出站套接字的防火墙标记 SO_MARK（1..=2147483647，除 reject 外均支持） [需 root / CAP_NET_ADMIN 或 CAP_NET_RAW]
+    # rate-limit: { tx: 20Mbps, rx: 100Mbps }   # [可选] 该出站的总速率上限，上传 tx、下载 rx，至少一个（默认不限制，除 reject 外均支持）
     tfo: false                                  # 是否对直连 TCP 启用 TCP Fast Open（true / false / auto）（默认 false）
     # happy-eyeballs:                           # [可选] 双栈并发拨号参数（默认启用）
     #   enable: true                            # 是否开启 Happy Eyeballs（默认 true，false 则串行拨号）
@@ -1080,7 +1085,7 @@ outbounds:                                      # 出站节点列表（DIRECT �
   #           enable: true                      # 是否启用 DirTLS（默认 false）
   #           secret: '<共享拼接密钥>'                # DirTLS 共享密钥（两端相同，关闭 DirTLS 时可保留）
   #           max-ech: 240                      # [可选] 拼接后 ECH 载荷的最大字节数（144..=16000，默认 240）
-  #           ech-overflow: reality-chrome      # [可选] 超过时的处理：reality-chrome（默认）| ignore
+  #           ech-overflow: reality-chrome      # [可选] 超过时的处理：reality-chrome（默认）| side-channel | ignore
   #         vision-seed:                        # [可选] 客户端侧 Vision 填充种子（字段与范围同入站 vision-seed）
   #           packets: 2                        # 填充初始数据包数
   #           regular-min: 8                    # 常规包最小填充字节
@@ -1321,7 +1326,7 @@ groups:                                         # 策略组列表（支持嵌套
 #   up: 50Mbps                                  # 上行总带宽：auto（默认，自动探测）或速率，如 50Mbps / 6MiB
 #   down: auto                                  # 下行总带宽，格式同 up
 #   default-weight: 100                         # 未写 p 的规则与其他流量的权重（1..=10000，默认 100）
-#                                               # 规则写法：'DOMAIN,api.example.org,default,p100:l100MiB2'（权重 100，限速 100 MiB/s，2 秒令牌桶）
+#                                               # 规则写法：'DOMAIN,api.example.org,default,p100:u20MiB:d100MiB2'（权重 100，上传限速 20 MiB/s，下载限速 100 MiB/s、2 秒令牌桶）
 
 route:                                          # 路由规则列表（从上到下首次命中生效，至少一项）
   # - 'SLOT,default'                            # [可选] 动态路由规则（route.db）显式插入锚点（默认槽位 default 位于最前，bottom 位于最后一条 MATCH 前，可自定义 ^[A-Za-z0-9_.-]{1,64}$）
@@ -1349,6 +1354,7 @@ route:                                          # 路由规则列表（从上到
   # - 'PROCESS-PATH,/usr/bin/firefox,default'   # [可选] 本地进程可执行文件绝对路径匹配 [hidepid 下跨 UID 需 root]
   # - 'PROCESS-NAME-REGEX,^(firefox|chromium)$,default' # [可选] 本地进程名正则匹配 [hidepid 下跨 UID 需 root]
   # - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default' # [可选] 本地进程路径正则匹配 [hidepid 下跨 UID 需 root]
+  # - 'GEOAPP,telegram,default'               # [可选] 应用或分类匹配（data-dir 中需要 geoapp.dat；支持 @attr 与 ! 取反）
   # - 'IN-NAME,local-http/local-socks,default'  # [可选] 入站名称匹配（/ 分隔多个入站名）
   # - 'IN-PORT,1080/2000-2010,default'          # [可选] 入站端口匹配
   # - 'IN-INTERFACE,br-lan/eth0,default'        # [可选] 连接进入的网卡匹配
@@ -1357,6 +1363,7 @@ route:                                          # 路由规则列表（从上到
   # - 'PROTOCOL,ssh/stun,default'               # [可选] 嗅探协议匹配：tls | http | quic | ssh | dns | stun | dtls | bittorrent | rdp | smb | mqtt | postgres | wireguard | ntp（需 sniffer.enable）
   # - 'IN-USER,alice/bob,default'               # [可选] 入站认证用户名匹配（全局 users[].name 或内联 username）
   # - 'IN-USER-ID,7/beta,default'               # [可选] 入站全局用户 users[].id 匹配
+  # - 'IN-MARK,work/games,default'              # [可选] HTTP 代理请求头 X-Calibox-Mark 匹配（区分大小写）
   # - 'NETWORK,UDP,default'                     # [可选] 传输层协议匹配：TCP | UDP | ICMP
   # - 'SRC-PORT,50000-51000,default'            # [可选] 客户端源端口匹配（支持单值、闭区间与 / 列表）
   # - 'DST-PORT,80/443/8000-8100,default'       # [可选] 目标端口匹配

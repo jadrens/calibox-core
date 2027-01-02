@@ -15,14 +15,14 @@ fn version_is_only_allowed_in_the_first_line() {
     let parse = |text: &str| Config::parse(Path::new("cfg.yaml"), text);
     let rest =
         "inbounds:\n  - { name: a, type: mixed, listen: '127.0.0.1:1' }\nroute: ['MATCH,DIRECT']\n";
-    for head in ["", "version: 1\n", "\n\r\nversion: 2 # x\n"] {
+    for head in ["", "version: 1\n", "\n\r\nversion: 2 # x\n", "version: 3\n"] {
         parse(&format!("{head}{rest}")).unwrap();
     }
     for bad in [
         format!("# a\nversion: 1\n{rest}"),
         format!("{rest}version: 1\n"),
         format!("version: 1\nversion: 1\n{rest}"),
-        format!("version: 3\n{rest}"),
+        format!("version: 4\n{rest}"),
         format!("version: a\n{rest}"),
     ] {
         assert!(parse(&bad).is_err(), "{bad}");
@@ -961,6 +961,27 @@ route: ['MATCH,DIRECT']
         )
         .is_err()
     );
+}
+
+#[test]
+fn rate_limit_is_for_outbounds_that_carry_traffic() {
+    let parse = |inbound: &str, outbound: &str| {
+        let text = format!(
+            "inbounds: [{{name: in, type: socks5, listen: '127.0.0.1:17890'{inbound}}}]\noutbounds: [{{name: a, {outbound}}}]\nroute: ['MATCH,DIRECT']\n"
+        );
+        Config::parse(Path::new("/etc/calibox/cfg.yaml"), &text)
+    };
+    let limit = "rate-limit: {tx: 20Mbps, rx: 100Mbps}";
+    let config = parse("", &format!("type: direct, {limit}")).unwrap();
+    assert!(config.outbounds[0].rate_limit.unwrap().enable);
+    for (inbound, outbound) in [
+        (format!(", {limit}"), "type: direct".to_owned()),
+        (String::new(), format!("type: reject, {limit}")),
+        (String::new(), "type: direct, rate-limit: {}".into()),
+        (String::new(), "type: direct, rate-limit: null".into()),
+    ] {
+        assert!(parse(&inbound, &outbound).is_err(), "{outbound}");
+    }
 }
 
 #[test]

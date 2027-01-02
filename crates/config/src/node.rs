@@ -26,6 +26,8 @@ pub struct Node {
     pub bind_address: Option<BindAddresses>,
     #[serde(rename = "routing-mark", default, deserialize_with = "present")]
     pub routing_mark: Option<u32>,
+    #[serde(rename = "rate-limit", default, deserialize_with = "present")]
+    pub rate_limit: Option<calibox_qos::RateLimit>,
     #[serde(rename = "dialer-proxy", default, deserialize_with = "present")]
     pub dialer_proxy: Option<String>,
     #[serde(rename = "allowed-dialer-group", default, deserialize_with = "present")]

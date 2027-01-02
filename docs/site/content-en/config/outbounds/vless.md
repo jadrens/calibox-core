@@ -38,7 +38,7 @@ tag: outbounds
             enable: true
             secret: '<DirTLS secret>'           # Same as on the server
             max-ech: 240                        # Largest ECH payload after splicing, in bytes. Default: 240
-            ech-overflow: reality-chrome        # reality-chrome | ignore. Default: reality-chrome
+            ech-overflow: reality-chrome        # reality-chrome | side-channel | ignore. Default: reality-chrome
 ```
 
 ```yaml typical reality
@@ -577,6 +577,7 @@ The largest ECH payload after splicing, in bytes. DirTLS makes the ECH payload o
 What happens above `max-ech`. Default value is `reality-chrome`.
 
 - `reality-chrome`: Uses a REALITY connection that looks like Chrome, with an ECH payload of `144` bytes, the smallest size of Chrome. Applications other than Chrome, such as Firefox, and ECH payloads without one of Chrome's sizes also use REALITY, with a random one of Chrome's four sizes.
+- `side-channel`: Splices all the same, also with `144` bytes and without another round trip. What does not fit goes over a separate REALITY connection. The client keeps one for each node, or up to four after packet loss, for redundant copies. It closes them after 5 minutes without traffic on the node. While it is not open, this is the same as `reality-chrome`. The server has to support it. See [Side channel](/docs/protocols/dirtls/#side-channel).
 - `ignore`: Splices all the same, without regard to `max-ech`. This saves a round trip, but the sizes are ones that Chrome never sends.
 
 Both options are only for outbounds. Targets that do not fit in `32` bytes, such as very long domains, always use REALITY.

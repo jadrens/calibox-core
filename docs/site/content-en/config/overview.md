@@ -6,7 +6,7 @@ sidebar_position: 1
 # Overview
 
 ```yaml
-version: 2
+version: 3
 config: {}
 perf: {}
 stats: {}
@@ -28,13 +28,14 @@ The configuration file must have the extension `.yaml` or `.yml`. Relative paths
 
 **`version`**: `integer`
 
-The version of the configuration format, currently `2`. It must be the first line of the file, with no comment before it.
+The version of the configuration format, currently `3`. It must be the first line of the file, with no comment before it.
 
 Without this line, the file counts as version `1`. Empty lines before it are ignored. An older version is converted one version at a time when the core reads it. The core runs with the result and does not change the file. To update the file itself, run `calibox-core convert --in-place config.yaml`. The old file stays as `config.yaml.v1`. Comments are kept, unless `tun` is written with `{ }` and has to change. A version newer than the core supports is an error.
 
 | Version | Change |
 | --- | --- |
 | `2` | `route-mode`, `auto-redirect`, `include-interface`, `exclude-interface`, `exclude-uid`, `exclude-uid-range`, `routing-mark` and `auto-redirect-input-mark` of `proxy.tun` moved to [`proxy.tun.linux`](/docs/config/tun/) |
+| `3` | Rules in `route` limit the upload with `u` and the download with `d`. `l100MiB2`, which limited both, becomes `u100MiB2:d100MiB2`. See [qos](/docs/config/qos/#rule-parameters) |
 
 **`config`**: [`object`](/docs/config/config/)
 
@@ -216,6 +217,9 @@ config:                                         # Global core runtime parameters
   #   geosite:                                  # [optional] GeoSite database update source
   #     url: 'https://updates.example.org/GeoSite.dat' # GeoSite.dat download URL
   #     interval: 12h                           # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, 0 = never, default 24h)
+  #   geoapp:                                   # [optional] App database update source (for GEOAPP rules, written to data-dir/geoapp.dat)
+  #     url: 'https://updates.example.org/geoapp.dat'
+  #     interval: 7d
   #   asn:                                      # [optional] ASN database update source (for IP-ASN rules; an uncompressed .mmdb, written to data-dir/ASN.mmdb)
   #     url: 'https://updates.example.org/ASN.mmdb' # ASN.mmdb download URL
   #     interval: 7d                            # [optional] Update interval of this source (seconds or a duration with s/m/h/d/w such as 30m or 1d12h; 1s..=365d, 0 = never, default 24h)
@@ -754,6 +758,7 @@ outbounds:                                      # Outbound node list (DIRECT and
     # interface-name: eth0                      # [optional] Bind the direct outbound to a NIC (SO_BINDTODEVICE; supported by all outbounds except reject) [requires root / CAP_NET_RAW]
     # bind-address: '198.51.100.2'              # [optional] Bind outbound unicast source IP (single string or dual-stack array ['198.51.100.2', '2001:db8::2']; supported by all except reject)
     # routing-mark: 2026                        # [optional] Override firewall mark SO_MARK on this outbound's sockets (1..=2147483647; supported by all except reject) [requires root / CAP_NET_ADMIN or CAP_NET_RAW]
+    # rate-limit: { tx: 20Mbps, rx: 100Mbps }   # [optional] Total rate through this outbound, upload tx and download rx, at least one (default: no limit; all except reject)
     tfo: false                                  # Enable TCP Fast Open (true / false / auto) for direct TCP (default false)
     # happy-eyeballs:                           # [optional] Dual-stack concurrent dialing (enabled by default)
     #   enable: true                            # Enable Happy Eyeballs (default true; false dials serially)
@@ -1078,7 +1083,7 @@ outbounds:                                      # Outbound node list (DIRECT and
   #           enable: true                      # Whether to use DirTLS (default false)
   #           secret: '<DirTLS secret>'         # DirTLS secret (same on both ends, may stay while DirTLS is off)
   #           max-ech: 240                      # [optional] Largest ECH payload after splicing, in bytes (144..=16000, default 240)
-  #           ech-overflow: reality-chrome      # [optional] What happens above it: reality-chrome (default) | ignore
+  #           ech-overflow: reality-chrome      # [optional] What happens above it: reality-chrome (default) | side-channel | ignore
   #         vision-seed:                        # [optional] Client-side Vision padding seed (fields and ranges as for inbound vision-seed)
   #           packets: 2                        # Number of initial packets to pad
   #           regular-min: 8                    # Min padding bytes for regular packets
@@ -1319,7 +1324,7 @@ groups:                                         # Policy group list (nested refe
 #   up: 50Mbps                                  # Total upload bandwidth: auto (default, detected) or a rate such as 50Mbps / 6MiB
 #   down: auto                                  # Total download bandwidth, same format as up
 #   default-weight: 100                         # Weight of rules without p and of other traffic (1..=10000, default 100)
-#                                               # Rule syntax: 'DOMAIN,api.example.org,default,p100:l100MiB2' (weight 100, limit 100 MiB/s, 2 second bucket)
+#                                               # Rule syntax: 'DOMAIN,api.example.org,default,p100:u20MiB:d100MiB2' (weight 100, upload limit 20 MiB/s, download limit 100 MiB/s with a 2 second bucket)
 
 route:                                          # Route rule list (first match from top to bottom wins; at least one entry)
   # - 'SLOT,default'                            # [optional] Explicit anchor for inserting dynamic route rules (route.db) (default slot default is first, bottom is before the last MATCH; custom names match ^[A-Za-z0-9_.-]{1,64}$)
@@ -1347,6 +1352,7 @@ route:                                          # Route rule list (first match f
   # - 'PROCESS-PATH,/usr/bin/firefox,default'   # [optional] Local process executable absolute path match [cross-UID under hidepid requires root]
   # - 'PROCESS-NAME-REGEX,^(firefox|chromium)$,default' # [optional] Local process name regex match [cross-UID under hidepid requires root]
   # - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default' # [optional] Local process path regex match [cross-UID under hidepid requires root]
+  # - 'GEOAPP,telegram,default'               # [optional] App or category match (needs geoapp.dat in data-dir; supports @attr and prefix !)
   # - 'IN-NAME,local-http/local-socks,default'  # [optional] Inbound name match (/-separated list of inbound names)
   # - 'IN-PORT,1080/2000-2010,default'          # [optional] Inbound port match
   # - 'IN-INTERFACE,br-lan/eth0,default'        # [optional] Match on the network interface on which the connection arrived
@@ -1355,6 +1361,7 @@ route:                                          # Route rule list (first match f
   # - 'PROTOCOL,ssh/stun,default'               # [optional] Sniffed protocol match: tls | http | quic | ssh | dns | stun | dtls | bittorrent | rdp | smb | mqtt | postgres | wireguard | ntp (needs sniffer.enable)
   # - 'IN-USER,alice/bob,default'               # [optional] Inbound authenticated username match (global users[].name or inline username)
   # - 'IN-USER-ID,7/beta,default'               # [optional] Inbound global user users[].id match
+  # - 'IN-MARK,work/games,default'              # [optional] Match on the header X-Calibox-Mark of requests to the HTTP proxy (case-sensitive)
   # - 'NETWORK,UDP,default'                     # [optional] Transport protocol match: TCP | UDP | ICMP
   # - 'SRC-PORT,50000-51000,default'            # [optional] Client source port match (single values, inclusive ranges and / lists)
   # - 'DST-PORT,80/443/8000-8100,default'       # [optional] Destination port match

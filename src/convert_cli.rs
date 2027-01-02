@@ -474,7 +474,7 @@ route:
             "{clean_native}proxy:\n  tun:\n    inbound: mixed-in\n    routing-mark: 7 # mine\n"
         );
         let (_, updated, cfg) = convert_and_parse(&old_tun);
-        assert!(updated.starts_with("version: 2\n"));
+        assert!(updated.starts_with("version: 3\n"));
         assert!(updated.ends_with("    linux:\n      routing-mark: 7 # mine\n"));
         assert_eq!(cfg.proxy.tun.unwrap().options.linux.routing_mark, 7);
     }
@@ -495,7 +495,7 @@ route:
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
 
         run(args(&["--in-place", file]).into_iter()).unwrap();
-        let wanted = format!("version: 2\n{old}").replace(
+        let wanted = format!("version: 3\n{old}").replace(
             "    auto-redirect: true # fast\n",
             "    linux:\n      auto-redirect: true # fast\n",
         );

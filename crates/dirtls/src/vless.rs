@@ -2,7 +2,7 @@ use crate::{
     Server, User,
     config::Id,
     encryption::EncryptedStream,
-    splice,
+    side, splice,
     transport::Transport,
     vision::{Reader, Seed, Switch, Traffic, VISION_FLOW, Writer},
 };
@@ -498,6 +498,21 @@ pub(crate) fn encode_request(id: Id, addons: &[u8], tcp: Option<&Target>) -> Res
     Ok(data)
 }
 
+/// Opens the connection that carries the ends of large ECH payloads, and waits for the server to take
+/// it.
+pub(crate) async fn request_side(stream: &mut VlessStream, id: Id) -> Result<()> {
+    let mut data = encode_request(id, VISION, None)?;
+    data.pop();
+    data.push(side::COMMAND);
+    data.extend(side::greeting());
+    stream.write_all(&data).await?;
+    stream.flush().await?;
+    let mut answer = [0; 2];
+    stream.read_exact(&mut answer).await?;
+    ensure!(answer == [0, 0], "invalid VLESS response");
+    Ok(())
+}
+
 async fn send_request(
     stream: &mut VlessStream,
     id: Id,
@@ -530,6 +545,8 @@ pub enum AcceptOutcome {
     Vless(Id, usize, Box<Seed>, Option<Flow>),
     /// A user without Vision.
     Standard(usize, StandardCommand),
+    /// Carries the ends of this user's large ECH payloads.
+    Side(usize),
     Fallback(Vec<u8>),
 }
 
@@ -599,6 +616,11 @@ pub async fn accept(
             Origin::new(inbound, source).user(user),
         )),
         MUX if server.udp => None,
+        side::COMMAND if server.splices() => {
+            stream.write_all(&[0, 0]).await?;
+            stream.flush().await?;
+            return Ok(AcceptOutcome::Side(user));
+        }
         _ => {
             if !fallbacks.is_empty() {
                 return Ok(AcceptOutcome::Fallback(recorded));

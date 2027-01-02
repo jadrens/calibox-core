@@ -231,6 +231,11 @@ impl<'a> Parser<'a> {
                 let (set, invert) = self.geo.site(self.data_dir, value)?;
                 Predicate::GeoSite(set, invert)
             }
+            "GEOAPP" => {
+                self.lookup.process = true;
+                let (set, invert) = self.geo.app(self.data_dir, value)?;
+                Predicate::App(set, invert)
+            }
             "DST-PORT" | "SRC-PORT" => Predicate::Port {
                 ranges: ranges(value)?,
                 source,
@@ -248,6 +253,7 @@ impl<'a> Parser<'a> {
                 ensure!(names.iter().all(|s| !s.is_empty()), "empty inbound name");
                 Predicate::Inbound(names)
             }
+            "IN-MARK" => Predicate::Origin(OriginTest::Label(names(value)?)),
             "IN-USER" => {
                 let users: Vec<_> = value.split('/').map(|s| s.trim().to_owned()).collect();
                 ensure!(users.iter().all(|s| !s.is_empty()), "empty inbound user");

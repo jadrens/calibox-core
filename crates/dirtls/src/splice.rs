@@ -1,6 +1,11 @@
 //! The application's ClientHello with a cover name, and a block in the ECH payload that says
 //! where it goes. Everybody else sees a browser that sends GREASE.
-use crate::{block, hello::*, names};
+use crate::{
+    block,
+    hello::*,
+    names,
+    side::{Key, Part},
+};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use calibox_reality::in_place::InPlace;
@@ -26,6 +31,8 @@ const OWN: usize = 64;
 /// Version, port, type and user. Only the outer cipher covers them.
 const OPEN: usize = 3;
 const VERSION: u8 = 0x10;
+/// Instead of [`VERSION`]: the end of the application's payload comes over the side channel.
+const CUT: u8 = 0x20;
 const OTHER_PORT: u8 = 0x08;
 const IPV4: u8 = 1;
 const IPV6: u8 = 2;
@@ -42,6 +49,9 @@ pub(crate) enum EchOverflow {
     /// It travels inside a REALITY connection that looks like Chrome.
     #[default]
     RealityChrome,
+    /// It is spliced with the smallest payload, and the rest takes the side channel. Until that is
+    /// open, as `reality-chrome`.
+    SideChannel,
     /// It is spliced all the same.
     Ignore,
 }
@@ -194,6 +204,7 @@ impl Identity {
         validate(host, port)?;
         let mut hello = Hello::parse(raw)?;
         let sni_ext = hello.find(SNI).map(|i| hello.extensions[i].1.as_slice());
+        let mut rest = None;
         let (keys, mut data, ech) = if let Some(i) = hello.find(ECH) {
             let ext = &hello.extensions[i].1;
             if !valid_ech(ext) {
@@ -204,23 +215,34 @@ impl Identity {
             let chrome = CHROME.contains(&len) && hello.starts_with_grease();
             // The size only depends on the one that the application chose. Another rule would
             // make some sizes more common than others.
-            let instead = chrome.then(|| if size > CHROME[3] { CHROME[0] } else { size });
-            if limit.overflow == EchOverflow::RealityChrome {
+            let mut instead = chrome.then(|| if size > CHROME[3] { CHROME[0] } else { size });
+            let mut payload = &ext[ECH_HEADER..];
+            if limit.overflow != EchOverflow::Ignore {
                 if !chrome {
                     return Ok(Masked::Reality(None));
                 }
                 if size > limit.max {
-                    return Ok(Masked::Reality(Some(CHROME[0])));
+                    instead = Some(CHROME[0]);
+                    if limit.overflow == EchOverflow::RealityChrome {
+                        return Ok(Masked::Reality(instead));
+                    }
+                    let (start, end) = payload.split_at(CHROME[0] - SHARED);
+                    payload = start;
+                    rest = Some(end.to_vec());
                 }
             }
+            let size = payload.len() + SHARED;
             let mut data = vec![0; SHARED];
             if self.describe(host, port, sni_ext, &mut data).is_none() {
                 return Ok(Masked::Reality(instead));
             }
+            if rest.is_some() {
+                data[0] ^= VERSION ^ CUT;
+            }
             let mut ech = ext[..ECH_HEADER - 2].to_vec();
             ech.extend((size as u16).to_be_bytes());
             ech.resize(ECH_HEADER + SHARED, 0);
-            ech.extend_from_slice(&ext[ECH_HEADER..]);
+            ech.extend_from_slice(payload);
             (self.keys(None), data, ech)
         } else {
             let mut data = vec![0; OWN];
@@ -249,7 +271,15 @@ impl Identity {
         block::encrypt(&keys.outer, &hash, &mut data);
         record[index + ECH_HEADER..][..data.len()].copy_from_slice(&data);
         let upgrade = InPlace::new(&inner, &self.salt, &record)?;
-        Ok(Masked::Splice(Box::new(Sealed { record, upgrade })))
+        let rest = rest.map(|rest| Part {
+            key: key_of(&data),
+            rest,
+        });
+        Ok(Masked::Splice(Box::new(Sealed {
+            record,
+            upgrade,
+            rest,
+        })))
     }
 
     /// Writes the target into `out`. `None` if it does not fit.
@@ -321,13 +351,18 @@ impl Identity {
         let mut data = payload.to_vec();
         payload.fill(0);
         let nonce = data[..32].try_into()?;
+        let key = key_of(&data);
         let (mut record, index) = hello.encode()?;
         let hash = bind(server, &record);
         record[index + ECH_HEADER..][..len].copy_from_slice(&data);
 
         block::decrypt(&keys.outer, &hash, &mut data);
         let (open, hidden) = data.split_at_mut(OPEN);
-        ensure!(open[0] & 0xf0 == VERSION, "not a dirtls block");
+        let cut = open[0] & 0xf0 == CUT;
+        ensure!(
+            open[0] & 0xf0 == VERSION || cut && !own,
+            "not a dirtls block"
+        );
         let member = members.get(&open[1..]).context("unknown identity")?;
         let inner = keys.inner(&member.key);
         block::decrypt(&inner, &[&hash[..], open].concat(), hidden);
@@ -381,8 +416,13 @@ impl Identity {
             host,
             port,
             nonce,
+            cut: cut.then_some(key),
         })
     }
+}
+
+fn key_of(block: &[u8]) -> Key {
+    *block.first_chunk().expect("a block has 32 bytes")
 }
 
 /// Ties a block to the server and to the rest of the ClientHello.
@@ -405,6 +445,8 @@ pub(crate) enum Masked {
 pub(crate) struct Sealed {
     pub(crate) record: Vec<u8>,
     pub(crate) upgrade: InPlace,
+    /// Has to reach the server over the side channel.
+    pub(crate) rest: Option<Part>,
 }
 
 pub(crate) struct Opened {
@@ -415,6 +457,23 @@ pub(crate) struct Opened {
     pub(crate) port: u16,
     /// A second ClientHello with the same value is a replay.
     pub(crate) nonce: [u8; 32],
+    /// The end of the ECH payload in `original` is missing. It has this name on the side channel.
+    pub(crate) cut: Option<Key>,
+}
+
+impl Opened {
+    /// Puts the missing end of the ECH payload back.
+    pub(crate) fn complete(&mut self, rest: &[u8]) -> Result<()> {
+        let mut hello = Hello::parse(&self.original)?;
+        let i = hello.find(ECH).context("no ECH")?;
+        let ext = &mut hello.extensions[i].1;
+        ext.extend_from_slice(rest);
+        let len = (ext.len() - ECH_HEADER) as u16;
+        ext[ECH_HEADER - 2..ECH_HEADER].copy_from_slice(&len.to_be_bytes());
+        self.original = hello.encode()?.0;
+        self.cut = None;
+        Ok(())
+    }
 }
 
 /// An outer hello with HKDF-SHA256, any of the three AEADs and an X25519 key.

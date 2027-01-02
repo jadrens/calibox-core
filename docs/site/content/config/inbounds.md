@@ -16,7 +16,7 @@ inbounds:                        # 必填，至少一个入站
     #     password: my-password  # 不能为空
 ```
 
-入站监听器列表．必填，不能为空．遇到未知字段会报错．`bind-address`、`routing-mark` 和 `dialer-proxy` 只能用于出站．
+入站监听器列表．必填，不能为空．遇到未知字段会报错．`bind-address`、`routing-mark`、`rate-limit` 和 `dialer-proxy` 只能用于出站．
 
 | `type` | 文档 |
 | --- | --- |

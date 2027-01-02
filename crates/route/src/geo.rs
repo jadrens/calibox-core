@@ -12,6 +12,7 @@ use maxminddb::{Reader, geoip2};
 use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
 use prost::{Message, bytes::Bytes};
 
+use crate::app::{AppSet, AppSetBuilder};
 use crate::{DomainSet, DomainSetBuilder, Flow, IpMatcher, IpSet, LoadTime, RoutePerf};
 
 pub(crate) type Database = Reader<Vec<u8>>;
@@ -93,6 +94,8 @@ pub(super) struct GeoData {
     asn: Option<Arc<Lazy<Database>>>,
     countries: HashMap<String, Arc<Lazy<Country>>>,
     sites: HashMap<String, Arc<Lazy<DomainSet>>>,
+    geoapp: Option<Index>,
+    apps: HashMap<String, Arc<AppSet>>,
 }
 
 impl GeoData {
@@ -105,6 +108,8 @@ impl GeoData {
             asn: None,
             countries: HashMap::new(),
             sites: HashMap::new(),
+            geoapp: None,
+            apps: HashMap::new(),
         }
     }
 }
@@ -461,13 +466,7 @@ impl GeoData {
         if let Some(set) = self.sites.get(&key) {
             return Ok((Arc::clone(set), invert));
         }
-        let mut parts = key.split('@');
-        let name = parts.next().unwrap();
-        let attrs: Vec<_> = parts.map(|attr| attr.trim().to_owned()).collect();
-        ensure!(
-            !name.is_empty() && attrs.iter().all(|s| !s.is_empty() && *s != "!"),
-            "invalid GEOSITE selector"
-        );
+        let (name, attrs) = attributes(&key)?;
         if self.geosite.is_none() {
             let path =
                 find_file(dir, &["geosite.dat"])?.ok_or_else(|| missing("geosite.dat", dir))?;
@@ -506,6 +505,27 @@ impl GeoData {
         self.sites.insert(key, Arc::clone(&set));
         Ok((set, invert))
     }
+
+    /// The groups are small, so they are always loaded at the start.
+    pub(super) fn app(&mut self, dir: &Path, value: &str) -> Result<(Arc<AppSet>, bool)> {
+        let (key, invert) = selector(value)?;
+        if let Some(set) = self.apps.get(&key) {
+            return Ok((Arc::clone(set), invert));
+        }
+        let (name, attrs) = attributes(&key)?;
+        if self.geoapp.is_none() {
+            let path =
+                find_file(dir, &["geoapp.dat"])?.ok_or_else(|| missing("geoapp.dat", dir))?;
+            self.geoapp = Some(Index::open(&path)?);
+        }
+        let group = self.geoapp.as_ref().unwrap().group(name);
+        let set = Arc::new(read_apps(
+            &group.context("missing GEOAPP group")?.read()?,
+            |entry| attrs.iter().all(|attr| entry.has_attr(attr)),
+        )?);
+        self.apps.insert(key, Arc::clone(&set));
+        Ok((set, invert))
+    }
 }
 
 fn open_mmdb(path: &Path) -> Result<Database> {
@@ -535,6 +555,28 @@ fn check_mmdb(path: &Path) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+/// The entries of a `GEOAPP` group that `filter` lets through.
+fn read_apps(group: &[u8], filter: impl Fn(&Domain) -> bool) -> Result<AppSet> {
+    let mut set = AppSetBuilder::default();
+    each_domain(group, |entry| match filter(&entry) {
+        true => set.add(entry.kind, entry.value),
+        false => Ok(()),
+    })?;
+    set.build()
+}
+
+/// Splits `name@attribute@!attribute`.
+fn attributes(key: &str) -> Result<(&str, Vec<String>)> {
+    let mut parts = key.split('@');
+    let name = parts.next().unwrap_or_default();
+    let attrs: Vec<_> = parts.map(|attr| attr.trim().to_owned()).collect();
+    ensure!(
+        !name.is_empty() && attrs.iter().all(|s| !s.is_empty() && *s != "!"),
+        "invalid geo selector"
+    );
+    Ok((name, attrs))
 }
 
 fn selector(value: &str) -> Result<(String, bool)> {
@@ -727,10 +769,11 @@ fn each_domain(group: &[u8], mut f: impl FnMut(Domain) -> Result<()>) -> Result<
 pub enum GeoFileKind {
     Ip,
     Site,
+    App,
     Asn,
 }
 
-/// Decode a `geoip.dat`, `geosite.dat` or `ASN.mmdb` candidate without installing it.
+/// Decode a `geoip.dat`, `geosite.dat`, `geoapp.dat` or `ASN.mmdb` candidate without installing it.
 /// Rejects anything the router could not load later: non-protobuf payloads,
 /// truncated bodies, empty lists, and malformed groups.
 pub fn validate_geo_file(path: &Path, kind: GeoFileKind) -> Result<()> {
@@ -744,6 +787,9 @@ pub fn validate_geo_file(path: &Path, kind: GeoFileKind) -> Result<()> {
         match kind {
             GeoFileKind::Ip => {
                 read_country(&bytes).with_context(|| format!("geo group {code}"))?;
+            }
+            GeoFileKind::App => {
+                read_apps(&bytes, |_| true).with_context(|| format!("GEOAPP group {code}"))?;
             }
             GeoFileKind::Asn => unreachable!("checked above"),
             GeoFileKind::Site => each_domain(&bytes, |domain| {

@@ -28,6 +28,9 @@ mod probe;
 mod proxy_protocol;
 mod relay;
 mod server;
+mod side;
+#[cfg(test)]
+mod side_tests;
 mod splice;
 #[cfg(test)]
 mod splice_tests;

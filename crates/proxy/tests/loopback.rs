@@ -239,6 +239,62 @@ async fn plain_http_routes_each_keep_alive_request() -> Result<()> {
 }
 
 #[tokio::test]
+async fn marks_of_http_requests_stay_in_the_proxy() -> Result<()> {
+    timeout(LIMIT, async {
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let recorder = Arc::new(Recorder {
+            origin: Some(origin.local_addr()?),
+            ..Recorder::default()
+        });
+        let addr = listen(json!({"type":"mixed"}), recorder.clone()).await?;
+        let mut client = TcpStream::connect(addr).await?;
+        client
+            .write_all(
+                b"GET http://one.invalid/ HTTP/1.1\r\nHost: one.invalid\r\n\
+            X-Calibox-Mark: work\r\n\r\n\
+            GET http://two.invalid/ HTTP/1.1\r\nHost: two.invalid\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        for _ in 0..2 {
+            let mut server = BufReader::new(origin.accept().await?.0);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(server.read_line(&mut headers).await?, 0);
+            }
+            assert!(!headers.to_lowercase().contains("calibox"), "{headers}");
+            server.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await?;
+        }
+        client.read_to_string(&mut String::new()).await?;
+        // Each request has its own.
+        let labels: Vec<_> = recorder.flows.lock().unwrap().drain(..).collect();
+        let labels: Vec<_> = labels
+            .iter()
+            .map(|flow| flow.origin.ingress.label.as_deref())
+            .collect();
+        assert_eq!(labels, [Some("work"), None]);
+
+        for (marks, status, label) in [
+            ("x-calibox-mark:  dev tools \r\n", "200", Some("dev tools")),
+            ("X-Calibox-Mark: a\r\nX-Calibox-Mark: b\r\n", "400", None),
+            ("X-Calibox-Mark:\r\n", "400", None),
+            ("X-Calibox-Mark: a/b\r\n", "400", None),
+        ] {
+            let mut client = BufReader::new(TcpStream::connect(addr).await?);
+            let request = format!("CONNECT three.invalid:443 HTTP/1.1\r\n{marks}\r\n");
+            client.write_all(request.as_bytes()).await?;
+            let mut line = String::new();
+            client.read_line(&mut line).await?;
+            assert!(line.starts_with(&format!("HTTP/1.1 {status}")), "{line}");
+            let flow = recorder.flows.lock().unwrap().pop();
+            assert_eq!(flow.is_some(), status == "200");
+            assert_eq!(flow.and_then(|f| f.origin.ingress.label).as_deref(), label);
+        }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn connect_preserves_early_bytes() -> Result<()> {
     timeout(LIMIT, async {
         let addr = listen(json!({"type":"http"}), Arc::new(Recorder::default())).await?;

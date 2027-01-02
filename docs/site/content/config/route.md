@@ -25,9 +25,10 @@ route:
   - 'IN-NAME,local-http/local-socks,default'                 # 入站名称
   - 'IN-USER,alice/bob,default'                              # 已认证用户的名称
   - 'IN-USER-ID,7/beta,default'                              # 已认证用户的 users[].id
+  - 'IN-MARK,work/games,default'                            # HTTP 代理请求头 X-Calibox-Mark 的值
   - 'IN-INTERFACE,br-lan/eth0,default'                       # 连接进入的网卡
   - 'DSCP,46/8-10,default'                                   # 0-63，取首个数据包
-  - 'DOMAIN,api.example.org,default,p100:l100MiB2'           # 完整域名．末尾可选：带宽权重与限速
+  - 'DOMAIN,api.example.org,default,p100:u20MiB:d100MiB2'           # 完整域名．末尾可选：带宽权重与限速
   - 'DOMAIN-SUFFIX,example.org,default'                      # 域名及其子域名
   - 'DOMAIN-KEYWORD,tracker,REJECT'                          # 域名中包含的文本
   - 'DOMAIN-WILDCARD,*.cdn-?.example.org,default'            # * 为任意文本，? 为一个字符
@@ -51,6 +52,7 @@ route:
   - 'PROCESS-NAME-REGEX,^(curl|wget)$,default'               # 正则表达式，忽略大小写
   - 'PROCESS-PATH,/usr/bin/firefox,default'                  # 程序的完整路径
   - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default'             # 正则表达式，忽略大小写
+  - 'GEOAPP,telegram@android,default'                      # geoapp.dat 中的应用．按进程名或包名识别
   - 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'              # 所有条件都命中
   - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default'       # 至少一个条件命中
   - 'NOT,((NETWORK,TCP)),default'                            # 条件未命中
@@ -93,10 +95,12 @@ route:
 | `NETWORK` | `NETWORK,UDP,proxy` | `TCP` / `UDP` / `ICMP` |
 | `IN-NAME` | `IN-NAME,local-http/local-socks,proxy` | 入站名，`/` 分隔 |
 | `IN-USER` / `IN-USER-ID` | `IN-USER,alice/bob,vip` | 认证用户名 / 全局 `users[].id` |
+| `IN-MARK` | `IN-MARK,work/games,proxy` | 程序在 HTTP 代理请求中写入的标记．见[请求标记](#qing-qiu-biao-ji) |
 | `UID` | `UID,1000/2000-2005,proxy` | 套接字 UID |
 | `GID` | `GID,1000/2000-2005,proxy` | 本机进程的用户组 |
 | `PROCESS-NAME` / `PROCESS-PATH` | `PROCESS-NAME,curl,proxy` | 进程名（Android 为包名）/ 绝对路径 |
 | `PROCESS-NAME-REGEX` / `PROCESS-PATH-REGEX` | `PROCESS-NAME-REGEX,^(curl\|wget)$,proxy` | 正则匹配，忽略大小写 |
+| `GEOAPP` | `GEOAPP,telegram,proxy` | `geoapp.dat` 中的应用或分类；支持 `@attr`/`@!attr` 与 `!` 取反．见[应用数据库](#ying-yong-shu-ju-ku) |
 | `AND` / `OR` | `AND,((NETWORK,TCP),(DST-PORT,443)),proxy` | 可嵌套，最大深度 `63` |
 | `NOT` | `NOT,((NETWORK,TCP)),proxy` | 只能有 `1` 个子条件 |
 | `RULE-SET` | `RULE-SET,lists/media.yaml,proxy,no-resolve` | 相对 `data-dir`；不能嵌套 `RULE-SET` |
@@ -111,7 +115,7 @@ route:
 
 `PROCESS-PATH` 和 `PROCESS-PATH-REGEX` 在 Android 上可以写入配置，但不会命中．
 
-任意顶层规则可在 `TARGET` 后附加带宽权重与限速，例如 `DOMAIN,api.example.org,proxy,p100:l100MiB2`，见 [qos / 带宽调度](/docs/config/qos/)。
+任意顶层规则可在 `TARGET` 后附加带宽权重与限速，例如 `DOMAIN,api.example.org,proxy,p100:u20MiB:d100MiB2`，见 [qos / 带宽调度](/docs/config/qos/)。
 
 ## 何时检查规则
 
@@ -253,9 +257,50 @@ payload:
 
 如果由服务器先发送数据，则无法识别任何协议．在[此类连接的常用端口](/docs/config/perf/#perf-route)上等待约 `10` 毫秒，在其他端口上等待 `sniffer.timeout`（默认 `100` 毫秒）．要避免等待，可以用前面的规则决定这些连接，例如 `DST-PORT,21/25/3306,DIRECT`．
 
+## 请求标记
+
+程序可以在发给 HTTP 代理的请求中加入请求头 `X-Calibox-Mark`，由 `IN-MARK` 规则选路．这样，同一程序的不同连接可以使用不同的出站：
+
+```bash
+curl -x http://127.0.0.1:17890 --proxy-header 'X-Calibox-Mark: work' https://example.org
+```
+
+```yaml
+route:
+  - 'IN-MARK,work,office'
+```
+
+- 适用于 `http`、`https` 和 `mixed` 入站的 HTTP 代理请求，包括 `CONNECT`．SOCKS5 没有请求头，不能使用标记．
+- 标记是一个名字，区分大小写，最长 `128` 字节，不能包含 `/` 和 `,`．标记无效或重复时返回 `400`．
+- 内核会删除这个请求头，目标服务器看不到．
+- 普通 HTTP 请求需要逐个写入．`https://` 网站的请求头在加密内容中，标记应写在 `CONNECT` 请求中，例如 curl 的 `--proxy-header`．
+- 任何能使用该入站的程序都能写入任意标记，所以不要用它限制权限．需要限制时使用 `IN-USER`．
+
 ## ASN 数据库
 
 `IP-ASN` 从 `data-dir` 读取 `ASN.mmdb`、`GeoLite2-ASN.mmdb` 或 `GeoIP2-ASN.mmdb`，支持 MaxMind 和 IPinfo 的格式．只有使用此类规则时才需要该文件，此时缺少文件，内核会自动下载 `ASN.mmdb`．来源和定时更新在 [`config.updates.asn`](/docs/config/config/#config-updates) 中设置．何时加载由 [`perf.route.load-asndata`](/docs/config/perf/#perf-route) 决定．
+
+## 应用数据库
+
+```yaml
+route:
+  - 'GEOAPP,telegram,proxy'               # 一个应用，包含所有系统的版本
+  - 'GEOAPP,category-games,DIRECT'        # 一类应用
+  - 'GEOAPP,!category-browser,DIRECT'     # 除浏览器以外的程序
+```
+
+`GEOAPP` 从 `data-dir` 读取 `geoapp.dat`，缺少文件时内核会自动下载．应用列表和名称见 [jadrens/geoapp](https://github.com/jadrens/geoapp)．来源和定时更新在 [`config.updates.geoapp`](/docs/config/config/#config-updates) 中设置．
+
+数据库只按名称识别应用，一条命中即可：
+
+| 名称 | 系统 |
+| --- | --- |
+| 进程名，忽略大小写和 `.exe` | Windows、Linux、macOS |
+| 应用名，如 `Telegram.app`，包括应用内的辅助程序 | macOS |
+| 包名，包括应用的其他进程 | Android |
+
+- 程序改名后无法识别．
+- 找不到连接所属的程序时，规则不会命中，取反时也一样．
 
 ## LUA 选路脚本
 
@@ -275,7 +320,7 @@ end
 
 规则有三种写法：`LUA,script.lua,TARGET`、`LUA,script.lua,uid,TARGET` 和 `LUA,script.lua,process,TARGET`．脚本路径相对于 `data-dir`，规范化后不能超出 `data-dir`．
 
-- 输入表 `f` 包含 `host`、`ip`、`port`、`source_ip`、`source_port`、`inbound`、`user`、`user_id` 和 `network`，以及 `uid`、`gid`、`process_name`、`process_path`、`in_port`、`in_interface`、`dscp`、`fwmark` 和 `protocol`（未知时为 `nil`）．
+- 输入表 `f` 包含 `host`、`ip`、`port`、`source_ip`、`source_port`、`inbound`、`user`、`user_id` 和 `network`，以及 `uid`、`gid`、`process_name`、`process_path`、`in_port`、`in_interface`、`in_mark`、`dscp`、`fwmark` 和 `protocol`（未知时为 `nil`）．
 - 返回 `true` 时命中本行的 `TARGET`．返回非空 `string` 时，按出站名或组名解析．返回 `false` 或 `nil` 时跳过本行．
 - 脚本在沙箱中运行，实现见 `crates/route/src/lua.rs`．沙箱移除了 `io`、`os` 和 `require`，并强制执行 `jit.off()`．
 - 单次执行最多 200,000 条指令，每 1000 条检查一次．内存上限为 8 MiB．

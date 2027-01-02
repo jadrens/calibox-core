@@ -602,6 +602,7 @@ impl Dispatcher {
                 interface: flow.origin.ingress.interface.as_deref().map(str::to_owned),
                 dscp: flow.origin.ingress.dscp,
                 mark: flow.origin.ingress.mark,
+                label: flow.origin.ingress.label.as_deref().map(str::to_owned),
                 gid: None,
                 protocol: sniff_proto,
             },
@@ -1041,7 +1042,10 @@ impl Dispatcher {
             match bound {
                 Some(session) => {
                     self.groups.record_dial_success(leaf);
-                    Ok(session)
+                    Ok(match self.dialers.limit(leaf) {
+                        Some(limit) => limit.datagram(session),
+                        None => session,
+                    })
                 }
                 None => {
                     self.on_outbound_dial_failure(leaf);

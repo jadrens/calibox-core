@@ -95,9 +95,12 @@ impl Dispatcher {
         let leaf = &decision.chains[0];
         if self.direct_nodes.contains(leaf) {
             let bind = self.direct_binds.get(leaf).cloned().unwrap_or_default();
-            return self
-                .ping_directly(&flow.target.host.text(), &echo, &bind)
-                .await;
+            let host = flow.target.host.text();
+            let ping = self.ping_directly(&host, &echo, &bind);
+            return match self.dialers.limit(leaf) {
+                Some(limit) => limit.ping(echo.payload.len(), ping).await,
+                None => ping.await,
+            };
         }
         timeout(TUNNEL_TIMEOUT, self.nodes[leaf].ping_icmp(flow, echo))
             .await

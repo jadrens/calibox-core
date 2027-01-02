@@ -16,6 +16,8 @@ pub struct Ingress {
     pub interface: Option<Arc<str>>,
     pub dscp: Option<u8>,
     pub mark: Option<u32>,
+    /// What the client wrote in `X-Calibox-Mark`. Only says what it wants, not who it is.
+    pub label: Option<Arc<str>>,
 }
 
 impl Ingress {
@@ -28,6 +30,7 @@ impl Ingress {
             interface: index.and_then(interface_name),
             dscp: tos.map(|tos| tos >> 2),
             mark: accepted::mark(stream),
+            label: None,
         }
     }
 
@@ -55,6 +58,7 @@ impl Ingress {
             interface: self.interface.or_else(|| other.interface.clone()),
             dscp: self.dscp.or(other.dscp),
             mark: self.mark.or(other.mark),
+            label: self.label.or_else(|| other.label.clone()),
         }
     }
 }
