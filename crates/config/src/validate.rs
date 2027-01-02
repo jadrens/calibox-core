@@ -112,6 +112,16 @@ impl Config {
                     "invalid outbound routing-mark {mark}"
                 );
             }
+            if let Some(limit) = &o.rate_limit {
+                limit
+                    .validate()
+                    .with_context(|| format!("outbound {}", o.name))?;
+                ensure!(
+                    o.role() != Role::Reject,
+                    "reject outbound {} cannot configure rate-limit",
+                    o.name
+                );
+            }
             if o.role() == Role::Reject {
                 ensure!(
                     o.interface_name.is_none()

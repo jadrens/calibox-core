@@ -47,3 +47,34 @@ Each outbound has a level that says which traffic it can carry. A level includes
 | `L3` | TCP, UDP and pings | `direct`, `direct-lab`, `wireguard`, `tailscale`, `lfp` |
 
 Traffic is refused if the outbound chosen by the rules has too low a level. See [When Rules Are Checked](/docs/config/route/#when-rules-are-checked).
+
+## `rate-limit`
+
+```yaml
+outbounds:
+  - name: edge
+    type: socks5
+    server: proxy.example.org
+    port: 1080
+    rate-limit:
+      tx: 20Mbps    # Upload
+      rx: 100Mbps   # Download
+```
+
+Limits the total rate through this node. All its connections share it. Works with every type except `reject`. Traffic that passes the node because of [`dialer-proxy`](/docs/config/group/#dialer-proxy-allowed-dialer-group) counts too.
+
+**`rate-limit.enable`**: `boolean`
+
+Whether to limit the rate. Default value is `true`. `false` is the same as leaving out `rate-limit` and costs nothing.
+
+**`rate-limit.tx`** / **`rate-limit.rx`**: `string`
+
+The upload and download rate, such as `20Mbps` or `2.5MB`, from 1 KiB/s to 1 TiB/s. See [qos](/docs/config/qos/#rule-parameters) for the units. At least one is required. A direction without a rate is not limited.
+
+- Downloads over the limit: UDP packets wait for about 20 ms at most and are then dropped. TCP loses nothing. It is read more slowly, and the receive window slows the peer down. Either way the peer sends less.
+- Uploads over the limit: TCP is written more slowly. UDP queues up to 128 packets per flow, and newer ones are then dropped.
+- After a pause, 0.1 seconds of traffic may pass at once.
+- It counts the data of the applications without proxy protocol and IP headers, so the rate on the network interface is slightly higher.
+- A node with a limit skips `splice(2)`, the DirTLS direct relay and forwarding in the kernel, and uses more CPU.
+- DNS queries that the core itself sends directly are not limited.
+- Use [qos](/docs/config/qos/) to limit by rule. If both are set, both apply.

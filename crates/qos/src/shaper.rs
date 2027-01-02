@@ -308,12 +308,25 @@ pub(crate) struct Shaper {
 
 impl Shaper {
     pub fn new(bandwidth: Bandwidth, default_weight: u32) -> Self {
-        let now = Instant::now();
         let (cap, auto) = match bandwidth {
             Bandwidth::Auto => (None, Some(Auto::new())),
             Bandwidth::Fixed(rate) => (Some(rate.bytes_per_sec() as f64), None),
         };
-        let shaper = Self {
+        let shaper = Self::empty(cap, auto);
+        shaper.add_class(default_weight, None);
+        shaper
+    }
+
+    /// One class, with nothing to share.
+    pub fn limited(limit: Option<Limit>) -> Self {
+        let shaper = Self::empty(None, None);
+        shaper.add_class(1, limit);
+        shaper
+    }
+
+    fn empty(cap: Option<f64>, auto: Option<Auto>) -> Self {
+        let now = Instant::now();
+        Self {
             state: Mutex::new(State {
                 sharing: false,
                 cap,
@@ -326,9 +339,7 @@ impl Shaper {
                 driving: false,
             }),
             sharing: AtomicBool::new(false),
-        };
-        shaper.add_class(default_weight, None);
-        shaper
+        }
     }
 
     pub fn add_class(&self, weight: u32, limit: Option<Limit>) -> usize {

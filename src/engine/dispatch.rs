@@ -1042,7 +1042,10 @@ impl Dispatcher {
             match bound {
                 Some(session) => {
                     self.groups.record_dial_success(leaf);
-                    Ok(session)
+                    Ok(match self.dialers.limit(leaf) {
+                        Some(limit) => limit.datagram(session),
+                        None => session,
+                    })
                 }
                 None => {
                     self.on_outbound_dial_failure(leaf);

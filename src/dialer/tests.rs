@@ -23,7 +23,7 @@ route: [ 'MATCH,c' ]
         cfg.outbounds.iter().map(|n| n.name.clone()),
         selectors(&cfg)?,
     )?;
-    Dialers::new(&cfg, &groups, None, None)
+    Dialers::new(&cfg, &groups, None, None, Default::default())
 }
 
 #[test]
@@ -52,18 +52,30 @@ groups:
 route: ['MATCH,edge']
 "#;
     let (cfg, groups) = parse(yaml_ok)?;
-    let dialers = Dialers::new(&cfg, &groups, None, Some(store.clone()))?;
+    let dialers = Dialers::new(&cfg, &groups, None, Some(store.clone()), Default::default())?;
     dialers.change("edge", Some("b")).unwrap();
 
     let reopened = Arc::new(crate::state::SelectStore::open(dir.path())?);
     let (cfg2, groups2) = parse(yaml_ok)?;
-    let dialers2 = Dialers::new(&cfg2, &groups2, None, Some(reopened.clone()))?;
+    let dialers2 = Dialers::new(
+        &cfg2,
+        &groups2,
+        None,
+        Some(reopened.clone()),
+        Default::default(),
+    )?;
     assert_eq!(dialers2.snapshot(Some("edge")).unwrap()["now"], "b");
 
     // Deleting override restores configured default on reload.
     dialers2.change("edge", None).unwrap();
     let (cfg3, groups3) = parse(yaml_ok)?;
-    let dialers3 = Dialers::new(&cfg3, &groups3, None, Some(reopened.clone()))?;
+    let dialers3 = Dialers::new(
+        &cfg3,
+        &groups3,
+        None,
+        Some(reopened.clone()),
+        Default::default(),
+    )?;
     assert_eq!(dialers3.snapshot(Some("edge")).unwrap()["now"], "a");
     assert!(dialers3.snapshot(Some("edge")).unwrap()["override"].is_null());
 
@@ -80,7 +92,7 @@ groups:
 route: ['MATCH,a']
 "#;
     let (cfg4, groups4) = parse(yaml_cycle)?;
-    let dialers4 = Dialers::new(&cfg4, &groups4, None, Some(reopened))?;
+    let dialers4 = Dialers::new(&cfg4, &groups4, None, Some(reopened), Default::default())?;
     assert_eq!(dialers4.snapshot(Some("a")).unwrap()["now"], "DIRECT");
     Ok(())
 }
@@ -106,7 +118,7 @@ fn supports_direct_reject_overrides_and_rejects_invalid_options() -> Result<()> 
         "outbounds:\n  - {name: DIRECT, type: direct}\n  - {name: REJECT, type: reject}\n  - {name: a, type: socks5, server: 127.0.0.1, port: 1081}",
         "groups: []",
     )?;
-    let dialers = Dialers::new(&cfg, &groups, None, None)?;
+    let dialers = Dialers::new(&cfg, &groups, None, None, Default::default())?;
     assert!(dialers.snapshot(None).unwrap().as_object().is_some());
 
     // Overriding DIRECT with socks5: node with dialer_proxy=None stays independent (no cycle),
@@ -115,7 +127,7 @@ fn supports_direct_reject_overrides_and_rejects_invalid_options() -> Result<()> 
         "outbounds:\n  - {name: DIRECT, type: socks5, server: 127.0.0.1, port: 1081}\n  - {name: free, type: socks5, server: 127.0.0.1, port: 1082}\n  - {name: via_direct, type: socks5, server: 127.0.0.1, port: 1083, dialer-proxy: DIRECT}",
         "groups: []",
     )?;
-    let dialers2 = Dialers::new(&cfg2, &groups2, None, None)?;
+    let dialers2 = Dialers::new(&cfg2, &groups2, None, None, Default::default())?;
     let g = dialers2.graph.read();
     assert_eq!(g.entries["DIRECT"].depth, 1);
     assert_eq!(g.entries["free"].depth, 1);
@@ -126,7 +138,7 @@ fn supports_direct_reject_overrides_and_rejects_invalid_options() -> Result<()> 
         "outbounds:\n  - {name: DIRECT, type: reject}\n  - {name: a, type: socks5, server: 127.0.0.1, port: 1081, dialer-proxy: DIRECT}",
         "groups: []",
     )?;
-    assert!(Dialers::new(&cfg_rej, &groups_rej, None, None).is_err());
+    assert!(Dialers::new(&cfg_rej, &groups_rej, None, None, Default::default()).is_err());
 
     // Extra unknown options or dialer-proxy on direct/reject must fail.
     for bad_out in [
@@ -137,7 +149,7 @@ fn supports_direct_reject_overrides_and_rejects_invalid_options() -> Result<()> 
     ] {
         let (bad_cfg, bad_groups) = parse(bad_out, "groups: []")?;
         assert!(
-            Dialers::new(&bad_cfg, &bad_groups, None, None).is_err(),
+            Dialers::new(&bad_cfg, &bad_groups, None, None, Default::default()).is_err(),
             "{bad_out}"
         );
     }
@@ -156,7 +168,7 @@ fn tailscale_outbounds_keep_their_identities_apart() {
         // As with the command line option.
         cfg.config.data_dir = Some("other".into());
         let groups = Groups::new(cfg.outbounds.iter().map(|n| n.name.clone()), vec![])?;
-        Dialers::new(&cfg, &groups, None, None)
+        Dialers::new(&cfg, &groups, None, None, Default::default())
     };
     let dialers = build("{name: c, type: tailscale, state-dir: x}").unwrap();
     let dir = |name: &str| dialers.nodes[name].option("state-dir").cloned();
@@ -227,7 +239,7 @@ route: ['MATCH,PROXY']
         cfg.outbounds.iter().map(|n| n.name.clone()),
         selectors(&cfg)?,
     )?;
-    let dialers = Dialers::new(&cfg, &groups, None, None)?;
+    let dialers = Dialers::new(&cfg, &groups, None, None, Default::default())?;
 
     let snap = dialers.snapshot(None).unwrap();
     assert_eq!(snap["dialers"]["pinned"]["locked"], json!(true));
@@ -308,7 +320,7 @@ route: [ 'MATCH,v' ]
         cfg.outbounds.iter().map(|n| n.name.clone()),
         selectors(&cfg)?,
     )?;
-    let dialers = Dialers::new(&cfg, &groups, None, None)?;
+    let dialers = Dialers::new(&cfg, &groups, None, None, Default::default())?;
     let node = dialers.handler("v");
     let flow = || {
         Flow::new(
@@ -392,7 +404,7 @@ route: ['MATCH,wg']
             cfg.outbounds.iter().map(|n| n.name.clone()),
             selectors(&cfg)?,
         )?;
-        Dialers::new(&cfg, &groups, None, None)
+        Dialers::new(&cfg, &groups, None, None, Default::default())
     };
     assert!(build("socks5").is_ok());
     let error = build("http").err().expect("HTTP has no UDP").to_string();
@@ -449,7 +461,7 @@ route: ['MATCH,a']
         cfg.outbounds.iter().map(|n| n.name.clone()),
         selectors(&cfg)?,
     )?;
-    let dialers = Dialers::new(&cfg, &groups, Some(resolver), None)?;
+    let dialers = Dialers::new(&cfg, &groups, Some(resolver), None, Default::default())?;
 
     let direct_v6 = &dialers.direct_handlers["direct-v6"];
     assert_eq!(dialers.snapshot(Some("a")).unwrap()["now"], "direct-v6");
@@ -524,7 +536,13 @@ groups:
 route: ['MATCH,edge']
 "#;
     let (cfg1, groups1) = parse(yaml_initial)?;
-    let dialers1 = Dialers::new(&cfg1, &groups1, None, Some(store.clone()))?;
+    let dialers1 = Dialers::new(
+        &cfg1,
+        &groups1,
+        None,
+        Some(store.clone()),
+        Default::default(),
+    )?;
     dialers1.select(&groups1, "relay", "no_udp").unwrap();
     assert_eq!(groups1.resolve("relay")?, "no_udp");
 
@@ -546,7 +564,13 @@ route: ['MATCH,edge']
     groups2.restore(reopened.load_group_selections()?);
     assert_eq!(groups2.resolve("relay")?, "no_udp");
 
-    let dialers2 = Dialers::new(&cfg2, &groups2, None, Some(reopened.clone()))?;
+    let dialers2 = Dialers::new(
+        &cfg2,
+        &groups2,
+        None,
+        Some(reopened.clone()),
+        Default::default(),
+    )?;
     assert_eq!(dialers2.snapshot(Some("edge")).unwrap()["now"], "udp_ok");
     assert_eq!(groups2.resolve("relay")?, "udp_ok");
 
@@ -564,7 +588,7 @@ route: ['MATCH,edge']
 "#;
     let (cfg3, mut groups3) = parse(yaml_no_compatible)?;
     groups3.restore(reopened.load_group_selections()?);
-    assert!(Dialers::new(&cfg3, &groups3, None, Some(reopened)).is_err());
+    assert!(Dialers::new(&cfg3, &groups3, None, Some(reopened), Default::default()).is_err());
     Ok(())
 }
 
@@ -601,7 +625,7 @@ route: ['MATCH,adtp_node']
 "#
     );
     let (cfg_bad, groups_bad) = parse(&bad_yaml)?;
-    let err = Dialers::new(&cfg_bad, &groups_bad, None, None)
+    let err = Dialers::new(&cfg_bad, &groups_bad, None, None, Default::default())
         .err()
         .unwrap();
     assert!(
@@ -629,7 +653,7 @@ route: ['MATCH,downstream']
 "#
     );
     let (cfg_ok, groups_ok) = parse(&ok_yaml)?;
-    let dialers = Dialers::new(&cfg_ok, &groups_ok, None, None)?;
+    let dialers = Dialers::new(&cfg_ok, &groups_ok, None, None, Default::default())?;
     assert_eq!(
         dialers.snapshot(Some("downstream")).unwrap()["now"],
         "adtp_node"
@@ -689,7 +713,7 @@ route: ['MATCH,DIRECT']
         cfg.outbounds.iter().map(|n| n.name.clone()),
         selectors(&cfg)?,
     )?;
-    let dialers = Dialers::new(&cfg, &groups, None, None)?;
+    let dialers = Dialers::new(&cfg, &groups, None, None, Default::default())?;
 
     let mk_flow = || {
         Flow::new(
@@ -748,7 +772,7 @@ route: ['MATCH,pick']
         cfg.outbounds.iter().map(|n| n.name.clone()),
         selectors(&cfg)?,
     )?;
-    let dialers = Dialers::new(&cfg, &groups, None, None)?;
+    let dialers = Dialers::new(&cfg, &groups, None, None, Default::default())?;
 
     // Hidden dialer group behavior is resolved for `mid`!
     assert_eq!(

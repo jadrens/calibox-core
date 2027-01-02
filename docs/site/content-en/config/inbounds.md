@@ -16,7 +16,7 @@ inbounds:                        # Required. At least one inbound
     #     password: my-password  # Must not be empty
 ```
 
-A list of inbound listeners. Required. Must not be empty. Unknown fields are rejected. `bind-address`, `routing-mark` and `dialer-proxy` are only for outbounds.
+A list of inbound listeners. Required. Must not be empty. Unknown fields are rejected. `bind-address`, `routing-mark`, `rate-limit` and `dialer-proxy` are only for outbounds.
 
 | `type` | Reference |
 | --- | --- |

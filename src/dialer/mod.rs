@@ -91,6 +91,7 @@ pub(crate) struct Dialers {
     perf: calibox_config::ResolvedPerf,
     direct_names: HashSet<String>,
     direct_handlers: BTreeMap<String, Arc<dyn Handler>>,
+    limits: calibox_qos::OutboundLimits,
     nodes: BTreeMap<String, Node>,
     groups: BTreeMap<String, Vec<String>>,
     group_behaviors: BTreeMap<String, SwitchBehavior>,
@@ -103,6 +104,7 @@ impl Dialers {
         selectors: &Groups,
         resolver: Option<Arc<calibox_transport::net::HostResolver>>,
         store: Option<Arc<crate::state::SelectStore>>,
+        limits: calibox_qos::OutboundLimits,
     ) -> Result<Arc<Self>> {
         let mut direct_names = HashSet::from([DIRECT.to_owned()]);
         let mut direct_handlers = BTreeMap::new();
@@ -121,7 +123,10 @@ impl Dialers {
                         resolver: resolver.clone(),
                         ..Default::default()
                     };
-                    let handler = calibox_outbound::build_direct(node, upstream, None)?;
+                    let mut handler = calibox_outbound::build_direct(node, upstream, None)?;
+                    if let Some(limit) = limits.get(&node.name) {
+                        handler = limit.outbound(handler);
+                    }
                     direct_names.insert(node.name.clone());
                     direct_handlers.insert(node.name.clone(), handler);
                 }
@@ -207,6 +212,7 @@ impl Dialers {
             perf,
             direct_names,
             direct_handlers,
+            limits,
             nodes,
             groups,
             group_behaviors,
@@ -448,6 +454,10 @@ impl Dialers {
             name: name.into(),
             dialers: self.clone(),
         })
+    }
+
+    pub(crate) fn limit(&self, name: &str) -> Option<&Arc<calibox_qos::OutboundLimit>> {
+        self.limits.get(name)
     }
 
     pub(super) fn has_direct_handler(&self, name: &str) -> bool {
