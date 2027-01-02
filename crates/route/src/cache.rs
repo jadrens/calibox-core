@@ -62,7 +62,7 @@ impl CacheKeyMask {
             Predicate::InboundUser(_) | Predicate::InboundUserId(_) => self.user = true,
             Predicate::Uid(_) => self.uid = true,
             Predicate::Network(_) => self.network = true,
-            Predicate::Process { .. } => self.process = true,
+            Predicate::Process { .. } | Predicate::App(..) => self.process = true,
             Predicate::All(rules) | Predicate::Any(rules) => {
                 for rule in rules {
                     self.include_predicate(rule);

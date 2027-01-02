@@ -42,6 +42,8 @@ config:
   #     url: 'https://example.org/GeoIP.dat'
   #   geosite:                                   # geosite.dat. Same fields as core
   #     url: 'https://example.org/GeoSite.dat'
+  #   geoapp:                                    # geoapp.dat. Same fields as core
+  #     url: 'https://example.org/geoapp.dat'
   #   asn:                                       # ASN.mmdb. Same fields as core
   #     url: 'https://example.org/ASN.mmdb'
   #   ui:                                        # Web dashboard. Same fields as core
@@ -248,6 +250,9 @@ config:
     geosite:
       url: 'https://updates.example.org/GeoSite.dat'
       interval: 12h
+    geoapp:
+      url: 'https://updates.example.org/geoapp.dat'
+      interval: 7d
     asn:
       url: 'https://updates.example.org/ASN.mmdb'
       interval: 7d
@@ -256,7 +261,7 @@ config:
       interval: 30d
 ```
 
-**`core` / `geoip` / `geosite` / `asn` / `ui`**: `{ url, interval? }`
+**`core` / `geoip` / `geosite` / `geoapp` / `asn` / `ui`**: `{ url, interval? }`
 
 The update sources. All are optional and independent of each other. Each is updated in the background, except with `interval: 0`.
 
@@ -265,6 +270,7 @@ The update sources. All are optional and independent of each other. Each is upda
 | `core` | The core binary. The new one is tested with `--check` first |
 | `geoip` | `geoip.dat` in `data-dir` |
 | `geosite` | `geosite.dat` in `data-dir` |
+| `geoapp` | `geoapp.dat` in `data-dir` |
 | `asn` | `ASN.mmdb` in `data-dir`, for [`IP-ASN`](/docs/config/route/#asn-database) rules. The file must be an uncompressed `.mmdb` |
 | `ui` | The web dashboard in [`api.ui`](/docs/config/api/), from a ZIP file. The directory is replaced, so it must not contain anything else |
 
@@ -273,6 +279,6 @@ If `data-dir` lacks one of these databases, the file of the same name next to th
 - `url`: Required. Must use HTTPS (including every redirect target), and must not contain a user name or password. At most 10 redirects are followed.
 - `interval`: The time between updates of this source. Default value is `24h`. `0` means never; an update through the API still works. Accepts integer seconds or a string with the units `s`, `m`, `h`, `d` and `w`, such as `12h` or `1d12h`. The valid range is `1s–365d`.
 
-A database is checked before it replaces the old file, and the rules are reloaded without closing connections. If a rule needs a database that is not in `data-dir`, the core downloads it when it starts, reloads or runs `--check`: from the source above, or without one through jsDelivr from [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) (`geoip`, `geosite`) and [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) (`asn`), or from GitHub if jsDelivr cannot be reached. The log shows the progress. If the download fails, the configuration is rejected.
+A database is checked before it replaces the old file, and the rules are reloaded without closing connections. If a rule needs a database that is not in `data-dir`, the core downloads it when it starts, reloads or runs `--check`: from the source above, or without one through jsDelivr from [v2ray-rules-dat](https://github.com/Loyalsoldier/v2ray-rules-dat) (`geoip`, `geosite`), [jadrens/geoapp](https://github.com/jadrens/geoapp) (`geoapp`) and [Loyalsoldier/geoip](https://github.com/Loyalsoldier/geoip) (`asn`), or from GitHub if jsDelivr cannot be reached. The log shows the progress. If the download fails, the configuration is rejected.
 
-> Warning: A hot reload (`PUT /configs`, `POST /restart` or `SIGHUP`) can change `interval` for any source, and can add, remove or change the `url` of the database sources (`geoip`, `geosite`, `asn`). It cannot add or remove `core` or `ui`, or change their `url`; this requires a restart.
+> Warning: A hot reload (`PUT /configs`, `POST /restart` or `SIGHUP`) can change `interval` for any source, and can add, remove or change the `url` of the database sources (`geoip`, `geosite`, `geoapp`, `asn`). It cannot add or remove `core` or `ui`, or change their `url`; this requires a restart.

@@ -231,6 +231,11 @@ impl<'a> Parser<'a> {
                 let (set, invert) = self.geo.site(self.data_dir, value)?;
                 Predicate::GeoSite(set, invert)
             }
+            "GEOAPP" => {
+                self.lookup.process = true;
+                let (set, invert) = self.geo.app(self.data_dir, value)?;
+                Predicate::App(set, invert)
+            }
             "DST-PORT" | "SRC-PORT" => Predicate::Port {
                 ranges: ranges(value)?,
                 source,

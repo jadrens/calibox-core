@@ -500,6 +500,94 @@ fn lua_load_failures_are_rejected() {
     }
 }
 
+/// A message with a list of groups, each with entries of a type, a value and an attribute.
+fn geoapp(groups: &[(&str, &[(u8, &str, &str)])]) -> Vec<u8> {
+    let field = |tag: u8, data: &[u8]| {
+        let size = [(data.len() & 0x7f | 0x80) as u8, (data.len() >> 7) as u8];
+        [&[tag << 3 | 2], &size[..], data].concat()
+    };
+    let mut file = Vec::new();
+    for (code, entries) in groups {
+        let mut group = field(1, code.as_bytes());
+        for (kind, value, attribute) in *entries {
+            let mut entry = vec![1 << 3, *kind];
+            entry.extend(field(2, value.as_bytes()));
+            if !attribute.is_empty() {
+                entry.extend(field(3, &field(1, attribute.as_bytes())));
+            }
+            group.extend(field(2, &entry));
+        }
+        file.extend(field(1, &group));
+    }
+    file
+}
+
+#[test]
+fn apps_by_name() {
+    let dir = tempdir().unwrap();
+    let error = Router::new(&["GEOAPP,chat,a".into()], dir.path())
+        .err()
+        .unwrap();
+    let missing = error
+        .root_cause()
+        .downcast_ref::<calibox_route::MissingGeoFile>()
+        .unwrap();
+    assert_eq!(missing.name, "geoapp.dat");
+    let entries: [(u8, &str, &str); 5] = [
+        (0, "Chat.exe", "windows"),
+        (0, "chat-desktop", "linux"),
+        (1, "^chat-beta-[0-9]+$", ""),
+        (0, "Chat Pro.app", "macos"),
+        (2, "org.example.chat", "android"),
+    ];
+    let file = geoapp(&[("CHAT", &entries), ("LINUX", &[(0, "chat", "")])]);
+    let path = dir.path().join("geoapp.dat");
+    fs::write(&path, file).unwrap();
+    calibox_route::validate_geo_file(&path, calibox_route::GeoFileKind::App).unwrap();
+    for invalid in ["GEOAPP,none,a", "GEOAPP,chat@,a", "GEOAPP,!,a"] {
+        assert!(Router::new(&[invalid.into()], dir.path()).is_err());
+    }
+
+    let r = router(
+        &[
+            "GEOAPP,chat@android,phone",
+            "GEOAPP,chat,chat",
+            "GEOAPP,!linux,other",
+            "MATCH,last",
+        ],
+        dir.path(),
+    );
+    assert!(r.owner_lookup().process);
+    for (name, path, expected) in [
+        (Some("org.example.chat"), None, "phone"),
+        (Some("org.example.chat:push"), None, "phone"),
+        (Some("org.example.chat2"), None, "other"),
+        (Some("CHAT.EXE"), None, "chat"),
+        (Some("Chat-Desktop"), None, "chat"),
+        (Some("chat-beta-12"), None, "chat"),
+        (
+            Some("Renderer"),
+            Some("/Applications/Chat Pro.app/Contents/Helper.app/Contents/MacOS/Renderer"),
+            "chat",
+        ),
+        (
+            Some("run"),
+            Some("/Applications/Other Chat Pro.app/Contents/MacOS/run"),
+            "other",
+        ),
+        (Some("curl"), Some("/usr/bin/curl"), "other"),
+        // Nobody knows the program, so it is not another one either.
+        (None, None, "last"),
+    ] {
+        let ctx = Context {
+            process: path.map(Into::into),
+            ..context("example.test")
+        };
+        let target = r.select_with_owner(&ctx, name, None);
+        assert_eq!(target.as_deref(), Some(expected), "{name:?} {path:?}");
+    }
+}
+
 #[test]
 fn marks_of_requests() {
     let dir = tempdir().unwrap();

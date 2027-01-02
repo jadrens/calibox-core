@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod app;
 mod cache;
 mod dns;
 mod domain_set;

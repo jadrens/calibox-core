@@ -134,7 +134,7 @@ The new file must fit the platform and accept the current configuration. If the 
 
 ## `POST /upgrade/geo`
 
-Downloads `geoip.dat`, `geosite.dat` and `ASN.mmdb`, as far as their sources are set, and loads them into the rules. At least one source must be set. Connections stay open. If the new files cannot be loaded, the old ones are restored. The status codes are those of `POST /upgrade`, but it also works when the TUN device comes from the host system.
+Downloads `geoip.dat`, `geosite.dat`, `geoapp.dat` and `ASN.mmdb`, as far as their sources are set, and loads them into the rules. At least one source must be set. Connections stay open. If the new files cannot be loaded, the old ones are restored. The status codes are those of `POST /upgrade`, but it also works when the TUN device comes from the host system.
 
 ## `POST /upgrade/ui`
 

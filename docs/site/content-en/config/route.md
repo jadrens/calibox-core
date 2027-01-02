@@ -52,6 +52,7 @@ route:
   - 'PROCESS-NAME-REGEX,^(curl|wget)$,default'               # Regular expression, ignores case
   - 'PROCESS-PATH,/usr/bin/firefox,default'                  # Full path of the program
   - 'PROCESS-PATH-REGEX,^/opt/tools/.*$,default'             # Regular expression, ignores case
+  - 'GEOAPP,telegram@android,default'                      # App in geoapp.dat, by program name or package
   - 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT'              # All conditions match
   - 'OR,((DOMAIN,one.test),(DOMAIN,two.test)),default'       # At least one condition matches
   - 'NOT,((NETWORK,TCP)),default'                            # The condition does not match
@@ -99,6 +100,7 @@ The format is `TYPE,PAYLOAD,TARGET[,options]`. `MATCH` has no payload. Sub-rules
 | `GID` | `GID,1000/2000-2005,proxy` | Group of the local process |
 | `PROCESS-NAME` / `PROCESS-PATH` | `PROCESS-NAME,curl,proxy` | Process name (package name on Android) / path |
 | `PROCESS-NAME-REGEX` / `PROCESS-PATH-REGEX` | `PROCESS-NAME-REGEX,^(curl\|wget)$,proxy` | Case-insensitive regex |
+| `GEOAPP` | `GEOAPP,telegram,proxy` | App or category in `geoapp.dat`; supports `@attr`, `@!attr` and `!`. See [App Database](#app-database) |
 | `AND` / `OR` | `AND,((NETWORK,TCP),(DST-PORT,443)),proxy` | Can be nested up to depth `63` |
 | `NOT` | `NOT,((NETWORK,TCP)),proxy` | Accepts one sub-condition |
 | `RULE-SET` | `RULE-SET,lists/media.yaml,proxy,no-resolve` | Relative to `data-dir`; cannot be nested |
@@ -277,6 +279,28 @@ route:
 ## ASN Database
 
 `IP-ASN` reads `ASN.mmdb`, `GeoLite2-ASN.mmdb` or `GeoIP2-ASN.mmdb` from `data-dir`. The formats of MaxMind and IPinfo are supported. The file is only needed if there is such a rule; if it is missing then, the core downloads `ASN.mmdb`. The source and scheduled updates are set in [`config.updates.asn`](/docs/config/config/#config-updates). [`perf.route.load-asndata`](/docs/config/perf/#perf-route) sets when it is loaded.
+
+## App Database
+
+```yaml
+route:
+  - 'GEOAPP,telegram,proxy'               # One app, on all systems
+  - 'GEOAPP,category-games,DIRECT'        # A category
+  - 'GEOAPP,!category-browser,DIRECT'     # Programs other than browsers
+```
+
+`GEOAPP` reads `geoapp.dat` from `data-dir`. If it is missing, the core downloads it. The apps and their names are in [jadrens/geoapp](https://github.com/jadrens/geoapp). The source and scheduled updates are set in [`config.updates.geoapp`](/docs/config/config/#config-updates).
+
+The database knows apps only by their names. One match is enough:
+
+| Name | System |
+| --- | --- |
+| Program name, without regard to case and `.exe` | Windows, Linux, macOS |
+| App name such as `Telegram.app`, also for the helper programs in the app | macOS |
+| Package name, also for the other processes of the app | Android |
+
+- Renamed programs are not found.
+- If the program of a connection cannot be found, the rule does not match, not even with `!`.
 
 ## LUA Script
 

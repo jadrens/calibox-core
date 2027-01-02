@@ -1704,7 +1704,10 @@ fn parse_geox(text: &str) -> Result<BTreeMap<String, String>> {
         serde_json::from_str(trimmed).context("GEO sources must be a JSON object")?;
     for (key, value) in raw {
         ensure!(
-            matches!(key.as_str(), "geoip" | "geosite" | "mmdb" | "asn"),
+            matches!(
+                key.as_str(),
+                "geoip" | "geosite" | "geoapp" | "mmdb" | "asn"
+            ),
             "GEO sources: unknown key {key:?}"
         );
         let addr = value
@@ -2144,7 +2147,7 @@ fn apply_tun_and_mode_settings(out: &mut Map<String, Value>, opts: &PrepareOptio
 }
 
 fn apply_geox_updates(out: &mut Map<String, Value>, geox: &BTreeMap<String, String>) -> Result<()> {
-    for kind in ["geoip", "geosite", "asn"] {
+    for kind in ["geoip", "geosite", "geoapp", "asn"] {
         if let Some(url) = geox.get(kind) {
             let updates = ensure_object(ensure_object(out, "config")?, "updates")?;
             let source = ensure_object(updates, kind)?;
